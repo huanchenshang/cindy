@@ -9,6 +9,8 @@ import {
   CODEX_COMPACTION_MODEL_UNAVAILABLE_REASON,
   CODEX_HISTORY_OVERSIZED_REASON,
   CONTEXT_OVERFLOW_REASON,
+  SESSION_TURN_LIMIT_REASON,
+  isSessionTurnLimitErrorMessage,
   REMOTE_COMPACT_ENCRYPTED_CONTENT_REASON,
   PI_REQUEST_BODY_RECOVERY_EXHAUSTED,
   type PiCacheCompatibility,
@@ -109,6 +111,14 @@ export function isOversizedHistoryErrorData(data: unknown): boolean {
   return (data as { reason?: unknown }).reason === CODEX_HISTORY_OVERSIZED_REASON;
 }
 
+export function isSessionTurnLimitErrorData(data: unknown): boolean {
+  if (!data || typeof data !== 'object') return false;
+  const value = data as { reason?: unknown; code?: unknown; providerErrorCode?: unknown; message?: unknown; sdkError?: unknown };
+  return value.reason === SESSION_TURN_LIMIT_REASON
+    || [value.code, value.providerErrorCode, value.message, value.sdkError]
+      .some(text => typeof text === 'string' && isSessionTurnLimitErrorMessage(text));
+}
+
 /** A new companion input may retire an explicitly rejected compact operation.
  * Bare empty responses, transport failures and ordinary generation errors are
  * not proof of a broken compact context. Reuse the native failure classifier.
@@ -150,6 +160,7 @@ export function holdsContextRecoveryBroadcast(
     isTerminalTurnErrorEvent(event) &&
     (isContextOverflowErrorData(event.data) ||
       isOversizedHistoryErrorData(event.data) ||
+      isSessionTurnLimitErrorData(event.data) ||
       // 与 sessionEventTerminal 的 overflowClaim 判据保持一致：PI compat 自愈的终态错误
       // 也要先压住广播并预留 persistId，否则自愈失败时 surfaceOverflowFailure 拿不到
       // 预留 id（dedup 已被吃掉），错误行不落库、后台任务历史里看不到失败。
@@ -444,6 +455,7 @@ export function findLatestRebuildableError(
       if (allowPiPromptTimeout && isPiPromptRpcTimeoutError(data)) return data;
       if (allowPiPromptTimeout && isPiRequestBodyRecoveryExhausted(data)) return data;
       if (isOversizedHistoryErrorData(data)) return data;
+      if (isSessionTurnLimitErrorData(data)) return data;
       if (allowCompanionCompactFailure && isCompanionCompactFailure(data)) return data;
       return null;
     }
@@ -747,9 +759,11 @@ export function createContextOverflowRollover(deps: ContextOverflowRolloverDeps)
   ): Promise<boolean> => {
     if (signal?.aborted) return true;
     const oversized = isOversizedHistoryErrorData(errorData);
-    const checkExternalOwner = oversized || isCompactionModelUnavailable(errorData);
+    const turnLimited = isSessionTurnLimitErrorData(errorData);
+    const nativeRecovery = oversized || turnLimited;
+    const checkExternalOwner = nativeRecovery || isCompactionModelUnavailable(errorData);
     const unsupportedOption = isUnsupportedRequestOptionErrorData(errorData);
-    if (!isContextOverflowErrorData(errorData) && !oversized && !unsupportedOption) return false;
+    if (!isContextOverflowErrorData(errorData) && !nativeRecovery && !unsupportedOption) return false;
     await deps.drainPersistQueue();
     const sessionRow = await deps.getSessionRow(sessionId);
     signal?.throwIfAborted();
@@ -760,7 +774,7 @@ export function createContextOverflowRollover(deps: ContextOverflowRolloverDeps)
     // 外部派单方有自己的重试语义，canonical bot 的派单走 owner 路径，不在这里代播。
     if (unsupportedOption && (sessionRow.source !== 'desktop' || sessionRow.agentKind !== 'pi')) return false;
     if (checkExternalOwner && sessionRow.agentKind !== 'codex') return false;
-    if (oversized && !canContinueContextRecovery(sessionRow)) return false;
+    if (nativeRecovery && !canContinueContextRecovery(sessionRow)) return false;
     // A plugin engine cannot shrink its own history; the task continues in a fresh session on the same
     // engine with a handoff (docs/plans/acp-plugin-bridge.md). getLiveSession hides plugin engine
     // runtimes, so the busy check and the retirement read the runtime itself; without that reader
@@ -920,6 +934,7 @@ export function createContextOverflowRollover(deps: ContextOverflowRolloverDeps)
         local: true,
         bytes: oversized ? 'violated' : 'unknown',
         tokens,
+        turns: turnLimited ? 'violated' : 'unknown',
       });
       if (action !== 'rebuild') return false;
       const handoffGeneration = deps.readPendingHandoffGeneration?.(sessionId);
@@ -929,16 +944,17 @@ export function createContextOverflowRollover(deps: ContextOverflowRolloverDeps)
       ]);
       signal?.throwIfAborted();
       const alreadyRolled =
-        rebuildMeta?.reason === 'context-overflow' ? rebuildMeta.sourceUserClientId : null;
+        rebuildMeta?.reason === 'context-overflow' || rebuildMeta?.reason === 'native-session-recovery'
+          ? rebuildMeta.sourceUserClientId : null;
       // Tool-heavy turns may have pushed the user out of the bounded history window.
       // Keep the original input identity and intent without replaying it as a new request.
       let recoverySource = source;
-      if (oversized && !source.some((message) => message.role === 'user' && !isSyntheticUser(message))) {
+      if (nativeRecovery && !source.some((message) => message.role === 'user' && !isSyntheticUser(message))) {
         const sourceUser = await deps.findLatestUser?.(sessionId);
         signal?.throwIfAborted();
         if (sourceUser && !isSyntheticUser(sourceUser)) recoverySource = [sourceUser, ...source];
       }
-      const plan = planContextOverflowRollover(recoverySource, alreadyRolled, oversized);
+      const plan = planContextOverflowRollover(recoverySource, alreadyRolled, nativeRecovery);
       if (plan.action === 'stop') {
         deps.log.info('context overflow rollover stopped', {
           sessionId,
@@ -967,14 +983,14 @@ export function createContextOverflowRollover(deps: ContextOverflowRolloverDeps)
         toLabel: label,
         sessionId,
         targetContextWindow: await rebuildWindow(sessionId, sessionRow, undefined, live?.getUsageSnapshot?.().contextWindow),
-        nextInputChars: oversized ? CODEX_HISTORY_CONTINUE_MESSAGE.length : extractPlainText(sourceText).length,
-        reason: oversized ? 'native-session-recovery' : 'context-overflow',
+        nextInputChars: nativeRecovery ? CODEX_HISTORY_CONTINUE_MESSAGE.length : extractPlainText(sourceText).length,
+        reason: nativeRecovery ? 'native-session-recovery' : 'context-overflow',
         companion: isBotChatContext(sessionRow),
         ...(await companionRecall(sessionId, isBotChatContext(sessionRow))),
       });
       signal?.throwIfAborted();
       await deps.commitRebuild(sessionId, handoff, {
-        reason: 'context-overflow',
+        reason: turnLimited ? 'native-session-recovery' : 'context-overflow',
         handoffCoverage,
         sourceUserClientId: plan.sourceUserClientId,
         sourceAgentKind: normalizeOverflowDbAgentKind(sessionRow.agentKind),
@@ -994,9 +1010,9 @@ export function createContextOverflowRollover(deps: ContextOverflowRolloverDeps)
       if (checkExternalOwner && deps.hasExternalRecoveryOwner?.(sessionId)) return false;
       const replay = await deps.replayUserMessage(
         sessionId,
-        oversized ? CODEX_HISTORY_CONTINUE_MESSAGE : plan.sourceUserContent,
-        oversized ? undefined : replayWireWithSourceNotes(sourceWire, plan, sendToSession),
-        oversized ? {
+        nativeRecovery ? CODEX_HISTORY_CONTINUE_MESSAGE : plan.sourceUserContent,
+        nativeRecovery ? undefined : replayWireWithSourceNotes(sourceWire, plan, sendToSession),
+        nativeRecovery ? {
           signal,
           continueFromHistory: true,
           sourceUserContent: plan.sourceUserContent,
@@ -1245,6 +1261,7 @@ export function createContextOverflowRollover(deps: ContextOverflowRolloverDeps)
       compactFailed ||
       (botChat && isCompanionCompactFailure(lastError));
     const oversized = isOversizedHistoryErrorData(lastError);
+    const turnLimited = sessionRow.agentKind === 'codex' && isSessionTurnLimitErrorData(lastError);
     const historyHealth = oversized && sessionRow.agentKind === 'codex' && sessionRow.sdkSessionId
       ? await deps.classifyCodexHistory?.(sessionRow.sdkSessionId)
       : undefined;
@@ -1252,6 +1269,7 @@ export function createContextOverflowRollover(deps: ContextOverflowRolloverDeps)
       local: true,
       bytes: piByteRecoveryFailed || historyHealth === 'oversized' || (oversized && historyHealth !== 'healthy') ? 'violated' : 'unknown',
       tokens: tokenViolated ? 'violated' : 'unknown',
+      turns: turnLimited ? 'violated' : 'unknown',
     });
     if (action !== 'rebuild' && !accountHandoff) return false;
     let lastUser: OverflowSourceMessage | undefined;
@@ -1269,7 +1287,7 @@ export function createContextOverflowRollover(deps: ContextOverflowRolloverDeps)
       lastUserIndex = -1;
     }
     if (!lastUser && (!accountHandoff || (!sessionRow.sdkSessionId && usedTokens === 0 && source.length === 0))) return false;
-    const rebuildReason: ContextRebuildReason = accountHandoff ? 'native-session-recovery' : isPiPromptRpcTimeoutError(lastError)
+    const rebuildReason: ContextRebuildReason = accountHandoff || turnLimited ? 'native-session-recovery' : isPiPromptRpcTimeoutError(lastError)
       ? 'pi-prompt-timeout'
       : 'context-overflow';
     // 待发出/失败的 user 还会由本次 send 或 Retry 再 wire 一次，交接里不能带。
@@ -1299,7 +1317,7 @@ export function createContextOverflowRollover(deps: ContextOverflowRolloverDeps)
       toLabel: label,
       sessionId,
       targetContextWindow: await rebuildWindow(sessionId, sessionRow, undefined, liveUsage?.contextWindow),
-      reason: botChat || isOversizedHistoryErrorData(lastError) ? 'native-session-recovery' : rebuildReason,
+      reason: botChat || isOversizedHistoryErrorData(lastError) || turnLimited ? 'native-session-recovery' : rebuildReason,
       companion: botChat,
       ...(await companionRecall(sessionId, botChat)),
     });
@@ -1453,7 +1471,7 @@ export function createContextOverflowRollover(deps: ContextOverflowRolloverDeps)
       try {
         // IM may not persist this input (protected content), and an attached IM
         // turn can outlive its binding. Check live ownership before any await.
-        if ((isOversizedHistoryErrorData(errorData) || isCompactionModelUnavailable(errorData))
+        if ((isOversizedHistoryErrorData(errorData) || isSessionTurnLimitErrorData(errorData) || isCompactionModelUnavailable(errorData))
           && deps.hasExternalRecoveryOwner?.(sessionId)) return false;
         // Terminal subscribers may release a headless/IM marker immediately.
         // Keep learning, but never take over that turn's replay after an await.

@@ -1,5 +1,6 @@
 import { createInlineImagePreprocessor } from './inlineImagePreprocessor.js';
 import { withCopilotForwardHeaders } from './copilot-account-url.js';
+import { createCodexSessionTurnLimitObserver } from './codex-session-turn-limit-observer.js';
 
 import { captureUsagePricing, createUsagePricingObserver } from './model-usage-pricing.js';
 import { rewriteFastModel } from './model-fast-mode.js';
@@ -427,6 +428,31 @@ type DownshiftRequest = { turnId: string; model: string; transport?: CodexDownsh
 const downshiftByThread = new Map<string, DownshiftRequest>();
 const downshiftByRequestHeaders = new WeakMap<RequestTransformCtx['headers'], DownshiftRequest>();
 const upstreamCapacityByThread = new Map<string, CodexUpstreamCapacitySignal>();
+const sessionTurnLimitListeners = new Map<string, Set<(event: { threadId: string; turnId: string }) => void>>();
+
+function subscribeCodexSessionTurnLimit(sessionId: string, listener: (event: { threadId: string; turnId: string }) => void): () => void {
+  let listeners = sessionTurnLimitListeners.get(sessionId);
+  if (!listeners) { listeners = new Set(); sessionTurnLimitListeners.set(sessionId, listeners); }
+  listeners.add(listener);
+  return () => {
+    const current = sessionTurnLimitListeners.get(sessionId);
+    current?.delete(listener);
+    if (current?.size === 0) sessionTurnLimitListeners.delete(sessionId);
+  };
+}
+
+function rootTurnReceipt(headers: Readonly<Record<string, string>>): { sessionId: string; threadId: string; turnId: string } | null {
+  const threadId = selectedThreadIdFromHeaders(headers);
+  const sessionId = threadToSession.get(threadId);
+  if (!sessionId || sessionToThread.get(sessionId) !== threadId || headerValue(headers, 'x-openai-subagent')
+    || guardianParentThreadIdFromHeaders(headers) || isCollabSpawnRequest(headers)) return null;
+  try {
+    const meta: unknown = JSON.parse(headerValue(headers, 'x-codex-turn-metadata'));
+    if (!isPlainObject(meta) || meta.thread_id !== threadId || typeof meta.turn_id !== 'string' || !meta.turn_id
+      || meta.request_kind === 'compaction') return null;
+    return { sessionId, threadId, turnId: meta.turn_id };
+  } catch { return null; }
+}
 const upstreamCapacityListenersBySession = new Map<
   string,
   Set<(event: { threadId: string; signal: CodexUpstreamCapacitySignal }) => void>
@@ -4231,6 +4257,20 @@ async function createCodexProxyHandle(
     requestGuard: ctx => {
       const textOnly = codexTextOnlyRequestGuard(isCodexTextOnly(selectedThreadIdFromHeaders(ctx.headers)), ctx, isChatGptUpstreamBase);
       if (ctx.method !== 'POST' || !/\/responses\/?(?:\?.*)?$/.test(ctx.url)) return textOnly;
+      // Freeze ownership at admission; late responses cannot stop a replacement.
+      const receipt = rootTurnReceipt(ctx.headers);
+      const observeRejection = (headers: Readonly<Record<string, number | string | string[] | undefined>>, httpError = false) =>
+        receipt ? createCodexSessionTurnLimitObserver({
+          contentType: String(headers['content-type'] ?? ''),
+          contentEncoding: String(headers['content-encoding'] ?? ''),
+          httpError,
+          onRejected: () => {
+            if (sessionToThread.get(receipt.sessionId) !== receipt.threadId) return;
+            for (const listener of [...sessionTurnLimitListeners.get(receipt.sessionId) ?? []]) {
+              try { listener({ threadId: receipt.threadId, turnId: receipt.turnId }); } catch { /* observation cannot disrupt forwarding */ }
+            }
+          },
+        }) : null;
       // This existing final-delivery boundary also sees Chat/Anthropic/Pi local
       // handlers. Namespace restoration has finished before anything reaches it.
       return {
@@ -4241,7 +4281,9 @@ async function createCodexProxyHandle(
             contentType: String(headers['content-type'] ?? ''),
             contentEncoding: String(headers['content-encoding'] ?? ''),
           }),
+          observeRejection(headers),
         ) ?? new PassThrough(),
+        errorResponse: headers => observeRejection(headers, true),
       };
     },
     // Accepted WebSockets route exclusively to CODEX_OAUTH_UPSTREAM (see resolver below).
@@ -4808,6 +4850,7 @@ function clearSessionThreads(sessionId: string): string[] {
   downshiftByThread.clear();
   upstreamCapacityByThread.clear();
   upstreamCapacityListenersBySession.clear();
+  sessionTurnLimitListeners.clear();
   subagentRouteByParentThread.clear();
   subagentRouteByThread.clear();
   smartSubagentRoutesByParentThread.clear();
@@ -4873,5 +4916,5 @@ function clearSessionThreads(sessionId: string): string[] {
   }));
   clearCodexTextOnlyPolicies();
 }
-return { setCodexAppliedCustomProviderRoutes, getRejectedCodexDownshiftModel, getObservedCodexUpstreamCapacity, subscribeCodexUpstreamCapacity, armCodexHttpRecovery, setCodexProxyAuthInjection, clearCodexProxyAuthInjection, getCodexProxyAuthInjectionState, getCodexProxyAuthInjection, setCodexSubagentOAuthReader, setCodexProxyGatewayKeyReader, getObservedCodexSubagentIdentity, chatBridgeSystemMessagePolicyForRoute, chatBridgeCapabilitiesForRoute, resolveXaiCodexCatalogModel, createCrossProviderCompactionCompatTransform, decideCodexRoute, createCodexGuestRoutingGuard, createModelRoutingTransform, getCodexThreadUpstreamOrigin, resetCodexThreadUpstreamForTest, withCodexUpstreamRecording, ensureCodexProxyReady, ensureCodexControlPlaneProxyReady, isCodexControlPlaneProxyHandleReady, getCodexControlPlaneProxyEndpoint, ensureCodexCustomContextProxyReady, isCodexCustomContextProxyHandleReady, getCodexCustomContextProxyEndpoint, releaseCodexCustomContextProxy, getCodexProxyEndpoint, registerComposed, registerReviewerRouteContext, registerChildThread, unregister, isCodexProxyHandleReady, disposeCodexProxy };
+return { setCodexAppliedCustomProviderRoutes, getRejectedCodexDownshiftModel, getObservedCodexUpstreamCapacity, subscribeCodexUpstreamCapacity, subscribeCodexSessionTurnLimit, armCodexHttpRecovery, setCodexProxyAuthInjection, clearCodexProxyAuthInjection, getCodexProxyAuthInjectionState, getCodexProxyAuthInjection, setCodexSubagentOAuthReader, setCodexProxyGatewayKeyReader, getObservedCodexSubagentIdentity, chatBridgeSystemMessagePolicyForRoute, chatBridgeCapabilitiesForRoute, resolveXaiCodexCatalogModel, createCrossProviderCompactionCompatTransform, decideCodexRoute, createCodexGuestRoutingGuard, createModelRoutingTransform, getCodexThreadUpstreamOrigin, resetCodexThreadUpstreamForTest, withCodexUpstreamRecording, ensureCodexProxyReady, ensureCodexControlPlaneProxyReady, isCodexControlPlaneProxyHandleReady, getCodexControlPlaneProxyEndpoint, ensureCodexCustomContextProxyReady, isCodexCustomContextProxyHandleReady, getCodexCustomContextProxyEndpoint, releaseCodexCustomContextProxy, getCodexProxyEndpoint, registerComposed, registerReviewerRouteContext, registerChildThread, unregister, isCodexProxyHandleReady, disposeCodexProxy };
 }

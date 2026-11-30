@@ -9,6 +9,7 @@ import {
 import {
   isContextOverflowErrorData,
   isOversizedHistoryErrorData,
+  isSessionTurnLimitErrorData,
   isUnsupportedRequestOptionErrorData,
   type createContextOverflowRollover,
   type OverflowClaimResult,
@@ -68,13 +69,14 @@ export interface RecoveryTerminal {
 
 export type HostContextRecovery = ReturnType<typeof createHostContextRecovery>;
 
-/** The three kinds of context recovery, each opened on the Host after its real-engine test. */
-export type ContextRecoveryKind = 'context-overflow' | 'oversized-history' | 'unsupported-request-option';
+/** Context recovery kinds, each opened on the Host after its real-engine test. */
+export type ContextRecoveryKind = 'context-overflow' | 'oversized-history' | 'session-turn-limit' | 'unsupported-request-option';
 
 /** Which kind of context recovery a terminal error's data asks for, if any. */
 export function contextRecoveryKind(data: unknown): ContextRecoveryKind | null {
   if (isContextOverflowErrorData(data)) return 'context-overflow';
   if (isOversizedHistoryErrorData(data)) return 'oversized-history';
+  if (isSessionTurnLimitErrorData(data)) return 'session-turn-limit';
   if (isUnsupportedRequestOptionErrorData(data)) return 'unsupported-request-option';
   return null;
 }
@@ -87,7 +89,7 @@ export function contextRecoveryKind(data: unknown): ContextRecoveryKind | null {
 export function holdsOverflowBroadcast(session: Pick<Session, 'remoteHostId'>, event: AgentEvent): boolean {
   return !session.remoteHostId && event.type === 'error' && isTerminalTurnErrorEvent(event)
     && (isContextOverflowErrorData(event.data) || isOversizedHistoryErrorData(event.data)
-      || isUnsupportedRequestOptionErrorData(event.data));
+      || isSessionTurnLimitErrorData(event.data) || isUnsupportedRequestOptionErrorData(event.data));
 }
 
 /**
@@ -124,6 +126,7 @@ export function createHostContextRecovery(deps: {
       isTerminalTurnErrorEvent: event => isTerminalTurnErrorEvent(event),
       isContextOverflowErrorData: data => isContextOverflowErrorData(data),
       isOversizedHistoryErrorData: data => isOversizedHistoryErrorData(data),
+      isSessionTurnLimitErrorData: data => isSessionTurnLimitErrorData(data),
       isUnsupportedRequestOptionErrorData: data => isUnsupportedRequestOptionErrorData(data),
       reserveTurnErrorPersistId: (...args) => history.reserveTurnErrorPersistId(...args),
       releaseReservedTurnErrorPersistId: (...args) => history.releaseReservedTurnErrorPersistId(...args),

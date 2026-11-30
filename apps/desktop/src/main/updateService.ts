@@ -205,11 +205,7 @@ function writeReloginFlag(targetVersion: string): void {
 
 // ── Constants ──────────────────────────────────────────────────────────────
 
-const FIRST_CHECK_DELAY_MS = 10_000;         // first background check delay
-const POLL_INTERVAL_MS = 30 * 60 * 1000; // 30min polling
 const AUTO_RELAUNCH_POLL_INTERVAL_MS = 30_000;
-// 启动态 manifest 短超时（#26）：probe 最坏 1.5s + external CDN P99 < 5s，8s 留足余量
-const STARTUP_MANIFEST_TIMEOUT_MS = 8_000;
 
 // ── State ──────────────────────────────────────────────────────────────────
 
@@ -230,8 +226,6 @@ let readyTargetArch: string | undefined;
 let updateChannelEpoch = 0;
 /** 本进程上次看到的有效渠道。别的共库实例改开关后,用这个发现跨进程渠道变化。 */
 let observedEnableBeta = false;
-let firstCheckTimer: ReturnType<typeof setTimeout> | null = null;
-let pollTimer: ReturnType<typeof setInterval> | null = null;
 let autoRelaunchPollTimer: ReturnType<typeof setInterval> | null = null;
 let isRelaunching = false;
 let lastErrorCode: string | undefined;
@@ -251,7 +245,6 @@ let committedChannelChangeInvalidation = false;
 let lastAutoRelaunchBlockReason: AutoRelaunchBlockReason | null = null;
 let lastBusyAtMs: number | null = null;
 let lastResumeAtMs: number | null = null;
-let startupUpdateCheckInProgress = false;
 let resolvedRelaunchTheme: 'light' | 'dark' = 'dark';
 let busyProbe: () => boolean | Promise<boolean> = () => false;
 
@@ -289,10 +282,11 @@ function broadcastChannelSettings(): void {
 
 function setStatus(status: UpdateStatus, extra?: Partial<UpdateStatusPayload>): void {
   currentStatus = status;
+  syncAutoRelaunchPoller();
   if (status !== 'downloading' && status !== 'superseding') downloadingVersion = undefined;
   lastErrorCode = extra?.errorCode;
   broadcastStatus({ status, ...extra });
-  if (status === 'ready' && !startupUpdateCheckInProgress && !extra?.errorCode) {
+  if (status === 'ready' && !extra?.errorCode) {
     void evaluateAutoRelaunch('status-ready');
   }
 }
@@ -513,33 +507,6 @@ async function getStartupRelaunchBlockReason(): Promise<AutoRelaunchBlockReason 
   return null;
 }
 
-/**
- * Startup update checks apply a staged patch as soon as it is ready (the historic
- * behavior), gated only by the lightweight startup policy above. Whenever that
- * policy blocks (dev / not ready / relaunching) the
- * patch stays staged and the app enters normally, surfacing the UpdateBanner.
- */
-async function buildStartupReadyReply(version: string | undefined): Promise<{
-  hasUpdate: true;
-  action: 'relaunch' | 'none';
-  version: string | undefined;
-}> {
-  if (!ensureWindowsUpdaterPrerequisites()) {
-    return { hasUpdate: true, action: 'none', version };
-  }
-  const blockReason = await getStartupRelaunchBlockReason();
-  if (blockReason) {
-    lastAutoRelaunchBlockReason = blockReason;
-    log.info(
-      'startup update relaunch deferred (%s); patch v%s remains ready',
-      blockReason,
-      version ?? '<unknown>',
-    );
-    return { hasUpdate: true, action: 'none', version };
-  }
-  return { hasUpdate: true, action: 'relaunch', version };
-}
-
 interface AutoRelaunchRequestResult {
   accepted: boolean;
   blockReason?: AutoRelaunchBlockReason;
@@ -615,8 +582,19 @@ function handlePowerMonitorActivity(): void {
   void evaluateAutoRelaunch('power-activity');
 }
 
-function startAutoRelaunchPoller(): void {
-  if (autoRelaunchPollTimer || isDev()) return;
+function syncAutoRelaunchPoller(): void {
+  // Only watch idle eligibility for a downloaded update the user chose to
+  // install automatically. Ordinary app use needs no update timer or disk polls.
+  const needed = currentStatus === 'ready' && !isDev() && !isCindyPersonalRuntime()
+    && readAutoUpdateSettings().autoRelaunchOnIdle;
+  if (!needed) {
+    if (autoRelaunchPollTimer) {
+      clearInterval(autoRelaunchPollTimer);
+      autoRelaunchPollTimer = null;
+    }
+    return;
+  }
+  if (autoRelaunchPollTimer) return;
   autoRelaunchPollTimer = setInterval(() => {
     void evaluateAutoRelaunch('poll');
   }, AUTO_RELAUNCH_POLL_INTERVAL_MS);
@@ -769,97 +747,6 @@ export function clearReloginFlag(): void {
   }
 }
 
-/**
- * Tri-state startup decision based on patch-info.json:
- *   - 'relaunch' → A patch matching a NEW version is sitting on disk; renderer
- *                  should show the splash relaunch dialog.
- *   - 'check'    → No usable patch (or patch already applied); proceed with a
- *                  manifest fetch as if this were a normal startup.
- *   - 'none'     → (Reserved; current implementation never returns this — kept
- *                  in the union for backward compatibility with prior callers.)
- */
-function checkExistingPatch(): {
-  action: 'relaunch' | 'check' | 'none';
-  version?: string;
-  targetArch?: string;
-} {
-  if (isCindyPersonalRuntime()) return { action: 'none' };
-  const updatesDir = getUpdatesDir();
-  const infoPath = path.join(updatesDir, PATCH_INFO_FILE);
-
-  let patchInfo: PatchInfo;
-  try {
-    const raw = fs.readFileSync(infoPath, 'utf-8');
-    patchInfo = JSON.parse(raw) as PatchInfo;
-    if (
-      typeof patchInfo.version !== 'string' ||
-      !patchInfo.version ||
-      typeof patchInfo.fileName !== 'string' ||
-      !patchInfo.fileName
-    ) {
-      throw new Error('invalid patch-info');
-    }
-  } catch {
-    return { action: 'check' };
-  }
-
-  const patchFilePath = path.join(updatesDir, patchInfo.fileName);
-  if (!fs.existsSync(patchFilePath)) {
-    removePatchInfo();
-    return { action: 'check' };
-  }
-
-  const currentEnableBeta = readObservedEnableBetaFromDisk();
-  if (typeof patchInfo.enableBeta === 'boolean' && patchInfo.enableBeta !== currentEnableBeta) {
-    log.info(
-      'discarding staged patch v%s from another update channel (patch=%s current=%s)',
-      patchInfo.version,
-      patchInfo.enableBeta ? 'beta' : 'release',
-      currentEnableBeta ? 'beta' : 'release',
-    );
-    discardExistingPatch(patchInfo, patchFilePath, true);
-    return { action: 'check' };
-  }
-
-  const currentVersion = app.getVersion();
-  const versionRelation = appUpdateRelation(patchInfo.version, patchInfo.targetArch);
-  if (versionRelation === 'same') {
-    // Patch matches current version → already applied; clean up and re-check.
-    // 换装原生架构的补丁在换装完成后（进程已是 arm64）同样走这里清理。
-    // Keep the matching relogin flag: auth initialization owns consuming it.
-    discardExistingPatch(patchInfo, patchFilePath, false);
-    return { action: 'check' };
-  }
-  if (versionRelation !== 'newer') {
-    log.warn(
-      'discarding non-upgrade staged patch: current=%s patch=%s relation=%s',
-      currentVersion,
-      patchInfo.version,
-      versionRelation,
-    );
-    discardExistingPatch(patchInfo, patchFilePath, true);
-    return { action: 'check' };
-  }
-
-  const attempts = patchInfo.applyAttempts ?? 0;
-  if (attempts >= 3) {
-    log.error(
-      'Patch v%s failed to apply %d times — giving up, clearing patch',
-      patchInfo.version, attempts,
-    );
-    try { fs.unlinkSync(patchFilePath); } catch { /* ignore */ }
-    removePatchInfo();
-    return { action: 'check' };
-  }
-
-  // Patch present, awaiting relaunch.
-  readyVersion = patchInfo.version;
-  readyFilePath = patchFilePath;
-  readyChannelEpoch = updateChannelEpoch;
-  readyTargetArch = patchInfo.targetArch;
-  return { action: 'relaunch', version: patchInfo.version, targetArch: patchInfo.targetArch };
-}
-
 function writePatchInfo(info: PatchInfo): void {
   try {
     fs.writeFileSync(
@@ -873,20 +760,6 @@ function writePatchInfo(info: PatchInfo): void {
 
 function removePatchInfo(): void {
   try { fs.unlinkSync(path.join(getUpdatesDir(), PATCH_INFO_FILE)); } catch { /* ignore */ }
-}
-
-function discardExistingPatch(
-  patchInfo: PatchInfo,
-  patchFilePath: string,
-  clearMatchingReloginFlag: boolean,
-): void {
-  try { fs.unlinkSync(patchFilePath); } catch { /* ignore */ }
-  removePatchInfo();
-  if (!clearMatchingReloginFlag) return;
-  const flag = readReloginFlag();
-  if (flag?.version === patchInfo.version) {
-    clearReloginFlag();
-  }
 }
 
 function isUpdateApplyCommitted(): boolean {
@@ -2475,6 +2348,7 @@ export function readAutoRelaunchOnIdleForAgent(): boolean {
 /** Same write as the Settings toggle IPC; only called after the user confirmed the Host card. */
 export function setAutoRelaunchOnIdleForAgent(enabled: boolean): boolean {
   writeAutoRelaunchOnIdle(enabled);
+  syncAutoRelaunchPoller();
   void evaluateAutoRelaunch('agent-settings-set');
   return readAutoUpdateSettings().autoRelaunchOnIdle;
 }
@@ -2550,12 +2424,14 @@ export function initUpdateService(): void {
       throwIpcError('INVALID_PARAMS', 'autoRelaunchOnIdle required (boolean)');
     }
     writeAutoRelaunchOnIdle(next);
+    syncAutoRelaunchPoller();
     void evaluateAutoRelaunch('settings-set');
     return autoUpdateSettingsWire();
   });
 
   ipcMain.handle('update-auto-settings-reset', () => {
     resetAutoUpdateSettings();
+    syncAutoRelaunchPoller();
     void evaluateAutoRelaunch('settings-reset');
     return autoUpdateSettingsWire();
   });
@@ -2731,187 +2607,24 @@ export function initUpdateService(): void {
     return { result };
   });
 
+  // Startup must stay offline: application updates are now checked and staged
+  // only after an explicit user action through `update-check-now`. Keep the IPC
+  // response for older renderers so they can finish the splash without waiting
+  // on a manifest request or an automatic relaunch.
   ipcMain.handle('update-check-startup', async () => {
-    log.info('update-check-startup called');
-    startupUpdateCheckInProgress = true;
-    try {
-      if (isDev() || isCindyPersonalRuntime()) {
-        return { hasUpdate: false, action: 'none' as const };
-      }
-
-      // 版本无关包(占位 0.0.0)整条启动更新链都豁免——不只 doCheckForUpdate:
-      // 本 handler 在调 checkForUpdate() 之前还有"本地 patch 直接 relaunch"的
-      // 快路径(下方 Step 1/2)。版本无关包与正式版同 userData,一台跑过正式版
-      // 的机器 updates/ 里可能残留已下好的 patch,不在这里挡住会把 0.0.0 安装体
-      // 启动即替换成线上版本。
-      if (isVersionlessAppVersion(app.getVersion())) {
-        log.info('Versionless build (placeholder %s) — skipping startup update flow', app.getVersion());
-        return { hasUpdate: false, action: 'none' as const };
-      }
-
-      // Step 1: prefer manifest (so we don't relaunch into a stale intermediate version).
-      // 启动态用短超时，避免 external CDN 慢时阻塞启动关键路径（#26）。
-      // 后台 30-min 轮询仍走默认 30s 超时。
-      const manifest = await fetchAppUpdateManifest(STARTUP_MANIFEST_TIMEOUT_MS);
-
-      if (!manifest) {
-        // Network unavailable — fall back to local patch.
-        log.info('Manifest fetch failed, falling back to local patch');
-        const patchResult = checkExistingPatch();
-        if (patchResult.action === 'relaunch' && process.platform !== 'linux') {
-          currentStatus = 'ready';
-          return await buildStartupReadyReply(patchResult.version);
-        }
-        if (patchResult.action === 'relaunch' && process.platform === 'linux') {
-          // Linux 安装的信任锚是 manifest 里的 installer 摘要;断网拿不到
-          // manifest 时旧补丁没有可信摘要,宁可重下也不装。
-          log.info('Linux: manifest unavailable — refusing to stage local patch without a trusted digest');
-          discardStagedPatchFiles();
-        }
-        return { hasUpdate: false, action: 'none' as const, error: 'manifest_failed' as const };
-      }
-
-      const latestVersion = manifest.app.version;
-      const currentVersion = app.getVersion();
-      log.info('Startup: current=%s, latest=%s', currentVersion, latestVersion);
-
-      const startupTargetArch = getAppUpdateTargetArch(manifest);
-      const startupVersionRelation = appUpdateRelation(latestVersion, startupTargetArch);
-      if (startupVersionRelation !== 'newer') {
-        // The online manifest is authoritative. A local patch that is no longer
-        // advertised must not survive into a later offline startup.
-        const patchResult = checkExistingPatch();
-        if (patchResult.action === 'relaunch') {
-          log.info(
-            'Discarding unadvertised local patch v%s (manifest relation=%s)',
-            patchResult.version,
-            startupVersionRelation,
-          );
-          discardStagedPatchFiles();
-        }
-        if (startupVersionRelation === 'invalid') {
-          log.info('[diag] update-check-startup returning error=manifest_failed');
-          return { hasUpdate: false, action: 'none' as const, error: 'manifest_failed' as const };
-        }
-        return { hasUpdate: false, action: 'none' as const };
-      }
-
-      if (!resolveUpdateAsset(manifest)) {
-        const patchResult = checkExistingPatch();
-        if (patchResult.action === 'relaunch') {
-          log.info('Discarding local patch v%s because the manifest has no update asset', patchResult.version);
-          discardStagedPatchFiles();
-        }
-        return { hasUpdate: false, action: 'none' as const };
-      }
-
-      // Step 2: local patch may already match latest → skip download.
-      const patchResult = checkExistingPatch();
-      if (
-        patchResult.action === 'relaunch'
-        && patchResult.version === latestVersion
-        && patchResult.targetArch === startupTargetArch
-      ) {
-        log.info('Local patch v%s matches latest, requesting relaunch', patchResult.version);
-        if (process.platform === 'linux') {
-          // 冷启动匹配旧补丁:把这份 CDN manifest 的 installer 摘要与大小
-          // 重新锚进进程内存,让后续 apply 有可信锚可用。
-          const installer = manifest.app.installer;
-          linuxStagedDebSha256 = installer?.sha256
-            ? normalizeLinuxDebSha256(installer.sha256)
-            : null;
-          linuxStagedDebSize = typeof installer?.size === 'number' && installer.size > 0
-            ? installer.size
-            : null;
-          if (!linuxStagedDebSha256 || linuxStagedDebSize === null) {
-            log.info('Linux: manifest has no installer digest/size — discarding local patch');
-            discardStagedPatchFiles();
-            return { hasUpdate: false, action: 'none' as const };
-          }
-        }
-        currentStatus = 'ready';
-        return await buildStartupReadyReply(patchResult.version);
-      }
-
-      // Stale local patch — drop refs, fresh download will overwrite.
-      if (patchResult.action === 'relaunch') {
-        log.info(
-          'Stale patch v%s (latest is v%s), will re-download',
-          patchResult.version, latestVersion,
-        );
-        readyVersion = undefined;
-        readyFilePath = undefined;
-        readyChannelEpoch = undefined;
-        readyTargetArch = undefined;
-        linuxStagedDebSha256 = null;
-        linuxStagedDebSize = null;
-      }
-
-      // Step 3: download (re-using the manifest we already have). Route through
-      // checkForUpdate() so the inFlightCheck guard catches a concurrent
-      // background poll that would otherwise start a duplicate download against
-      // the same destPath.
-      const result = await checkForUpdate(manifest);
-      log.info('Startup download result: %s', result);
-
-      if (result === 'manifest_failed') {
-        log.info('[diag] update-check-startup returning error=manifest_failed');
-        return { hasUpdate: false, action: 'none' as const, error: 'manifest_failed' as const };
-      }
-      if (result === 'download_failed') {
-        // We KNOW there is a newer version (manifest already confirmed); we just
-        // couldn't pull the file. hasUpdate=true keeps the renderer in splash so
-        // a "download failed, retry" dialog shows instead of falling through to
-        // phase 2 with the stale binary.
-        log.info('[diag] update-check-startup returning error=download_failed');
-        return { hasUpdate: true, action: 'none' as const, error: 'download_failed' as const };
-      }
-      const reply =
-        currentStatus === 'ready'
-          ? await buildStartupReadyReply(readyVersion)
-          : { hasUpdate: false, action: 'none' as const, version: readyVersion };
-      // Diagnostic: 时间戳就是 reply 在主进程被推上 IPC 的瞬间，配合 broadcastUpdateProgress
-      // 的 [diag] 日志可以还原"reply 与 progress 事件谁先到渲染端"的顺序——这是 splash 100%
-      // 卡死的关键证据。
-      log.info(
-        '[diag] update-check-startup returning hasUpdate=%s action=%s version=%s',
-        reply.hasUpdate,
-        reply.action,
-        reply.version ?? '<none>',
-      );
-      return reply;
-    } finally {
-      startupUpdateCheckInProgress = false;
-    }
+    log.info('update-check-startup skipped; automatic version checks are disabled');
+    return { hasUpdate: false, action: 'none' as const };
   });
 
-  if (isDev() || isCindyPersonalRuntime()) {
-    log.info('Dev mode — skipping background polling');
-    return;
+  if (!isDev() && !isCindyPersonalRuntime()) {
+    // These events only re-evaluate an already staged update selected by the
+    // user; they never fetch a manifest or start a download.
+    powerMonitor.on('resume', handlePowerMonitorActivity);
+    powerMonitor.on('unlock-screen', handlePowerMonitorActivity);
+    powerMonitor.on('user-did-become-active', handlePowerMonitorActivity);
   }
-
-  startAutoRelaunchPoller();
-  powerMonitor.on('resume', handlePowerMonitorActivity);
-  powerMonitor.on('unlock-screen', handlePowerMonitorActivity);
-  powerMonitor.on('user-did-become-active', handlePowerMonitorActivity);
-
-  firstCheckTimer = setTimeout(() => {
-    firstCheckTimer = null;
-    log.info('First background check fires');
-    checkForUpdate().catch((err) => {
-      log.error('Background check threw:', err);
-    });
-
-    pollTimer = setInterval(() => {
-      log.info('Poll timer fires');
-      checkForUpdate().catch((err) => {
-        log.error('Poll check threw:', err);
-      });
-    }, POLL_INTERVAL_MS);
-  }, FIRST_CHECK_DELAY_MS);
-
   observedEnableBeta = readObservedEnableBetaFromDisk();
-  log.info('Initialized — first check in 10s, polling every 30min');
+  log.info('Initialized — automatic version checks disabled');
 }
 
 /**
@@ -2951,14 +2664,6 @@ export async function enableUncustomizedBetaChannel(
 }
 
 export function stopUpdateService(): void {
-  if (firstCheckTimer) {
-    clearTimeout(firstCheckTimer);
-    firstCheckTimer = null;
-  }
-  if (pollTimer) {
-    clearInterval(pollTimer);
-    pollTimer = null;
-  }
   if (autoRelaunchPollTimer) {
     clearInterval(autoRelaunchPollTimer);
     autoRelaunchPollTimer = null;

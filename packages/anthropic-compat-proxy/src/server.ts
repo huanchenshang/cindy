@@ -2489,7 +2489,8 @@ export async function createAnthropicCompatProxy(opts: ProxyOptions): Promise<Pr
       if (requestGuard) {
         headers['accept-encoding'] = 'identity';
         installResponseGuard(res, () => res.statusCode >= 400
-          ? new PassThrough() // Native clients treat HTTP failures as errors, never executable output.
+          // Native clients treat HTTP failures as errors, never executable output.
+          ? requestGuard!.errorResponse?.(res.getHeaders()) ?? new PassThrough()
           : requestGuard!.response(res.getHeaders()), error => {
           logger.warn?.('response guard rejected upstream payload', { reqId, err: String(error) });
         });

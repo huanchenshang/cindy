@@ -27830,6 +27830,100 @@ describe('CodexAgent turn lifecycle', () => {
     }
   });
 
+  // Regression: an exhausted account was treated as transient willRetry and left
+  // the task running until a manual Stop. Existing lifecycle tests cover ordinary
+  // 429 backoff/model denial, not explicit quota exhaustion. Unit tier: drive the
+  // real handle, delay the interrupt ACK, then send again without manual Stop.
+  it.each([
+    { message: 'Account allowance exhausted.', codexErrorInfo: 'usageLimitExceeded' },
+    { message: 'Task budget exhausted.', codexErrorInfo: 'sessionBudgetExceeded' },
+    { message: 'HTTP 429: You have hit your usage limit.' },
+  ] satisfies Array<{ message: string; codexErrorInfo?: CodexErrorInfo }>)('settles a retrying exhausted-quota turn before releasing its running state: %j', async error => {
+    const interruptAck = deferred<Record<string, never>>();
+    const agent = new CodexAgent(createDeps());
+    const host = installFakeHost(agent, method => method === Method.TurnInterrupt ? interruptAck.promise
+      : method === Method.TurnStart ? { turn: { id: 'turn-2' } } : undefined);
+    const handle = await agent.startSession({ sessionId: 'quota-settlement', model: 'gpt-6.1-sol', workingDir: '/repo' });
+    const iterator = handle.events()[Symbol.asyncIterator]();
+    try {
+      const handlers = host.getThreadHandlers()!;
+      const threadId = 'start-thread-id', turnId = 'turn-1';
+      handlers.turnStarted?.({ threadId, turn: { id: turnId } });
+      handlers.error?.({ threadId, turnId: 'old-turn', willRetry: true, error });
+      expect(host.request.mock.calls.filter(([method]) => method === Method.TurnInterrupt)).toHaveLength(0);
+
+      handlers.error?.({ threadId, turnId, willRetry: true, error });
+      expect(host.request).toHaveBeenCalledWith(Method.TurnInterrupt, { threadId, turnId });
+      expect(handle.isTurnRunning?.()).toBe(true);
+      handlers.error?.({ threadId, turnId, willRetry: true, error });
+      handlers.turnCompleted?.({ threadId, turn: { id: turnId, status: 'interrupted' } });
+      expect(handle.isTurnRunning?.()).toBe(true);
+
+      interruptAck.resolve({});
+      const failure = await nextEvent(iterator);
+      expect(failure).toMatchObject({
+        type: 'error', data: { message: error.message, isTerminal: true, willRetry: false, usageLimit: true },
+      });
+      expect(failure.data).not.toHaveProperty('reason');
+      if ('codexErrorInfo' in error) expect(failure.data.codexErrorInfo).toBe(error.codexErrorInfo);
+      expect(await nextEvent(iterator)).toMatchObject({ type: 'status', data: { status: 'Done', isRunning: false } });
+      expect(handle.isTurnRunning?.()).toBe(false);
+      expect(host.request.mock.calls.filter(([method]) => method === Method.TurnInterrupt)).toHaveLength(1);
+      expect(host.request.mock.calls.filter(([method]) => method === Method.TurnStart)).toHaveLength(0);
+
+      await handle.send({ type: 'user', content: 'Continue after changing the model.' });
+      handlers.turnCompleted?.({ threadId, turn: { id: turnId, status: 'failed', error } });
+      expect(handle.getCurrentTurnId?.()).toBe('turn-2');
+      expect(handle.isTurnRunning?.()).toBe(true);
+      expect(host.request.mock.calls.filter(([method]) => method === Method.TurnStart)).toHaveLength(1);
+    } finally {
+      interruptAck.resolve({});
+      await handle.close();
+    }
+  });
+
+  // Regression: a real upstream 100-turn refusal may produce no native error
+  // notification. Unit tier: drive both observation entries and the real handle;
+  // assert one bounded interrupt, a recoverable terminal and released running state.
+  it.each(['native', 'proxy'] as const)('settles a conversation limit reported by %s without waiting for manual Stop', async entry => {
+    let rejectTurn: ((event: { threadId: string; turnId: string }) => void) | undefined;
+    const unsubscribe = vi.fn();
+    const agent = new CodexAgent(createDeps({}, { subscribeCodexSessionTurnLimit: (_sessionId, listener) => {
+      rejectTurn = listener; return unsubscribe;
+    } }));
+    const interruptAck = deferred<Record<string, never>>();
+    const host = installFakeHost(agent, method => method === Method.TurnInterrupt ? interruptAck.promise : undefined);
+    const handle = await agent.startSession({ sessionId: 'conversation-limit', model: 'gpt-6.1-sol', workingDir: '/repo' });
+    try {
+      const handlers = host.getThreadHandlers()!;
+      const iterator = handle.events()[Symbol.asyncIterator]();
+      const threadId = 'start-thread-id', turnId = 'turn-1';
+      handlers.turnStarted?.({ threadId, turn: { id: turnId } });
+      rejectTurn?.({ threadId: 'other-thread', turnId });
+      rejectTurn?.({ threadId, turnId: 'old-turn' });
+      expect(host.request.mock.calls.filter(([method]) => method === Method.TurnInterrupt)).toHaveLength(0);
+      if (entry === 'proxy') rejectTurn?.({ threadId, turnId });
+      else handlers.error?.({ threadId, turnId, willRetry: true, error: {
+        message: 'Reconnecting... 1/5', additionalDetails: '{"error":{"code":"session_turn_limit_exceeded"}}',
+      } });
+      expect(host.request).toHaveBeenCalledWith(Method.TurnInterrupt, { threadId, turnId });
+      expect(handle.isTurnRunning?.()).toBe(true);
+      rejectTurn?.({ threadId, turnId });
+      interruptAck.resolve({});
+      const failure = await nextEvent(iterator);
+      expect(failure).toMatchObject({ type: 'error', data: { reason: 'session-turn-limit', isTerminal: true, willRetry: false } });
+      expect(failure.data.usageLimit).not.toBe(true);
+      expect(await nextEvent(iterator)).toMatchObject({ type: 'status', data: { isRunning: false } });
+      expect(handle.isTurnRunning?.()).toBe(false);
+      expect(host.request.mock.calls.filter(([method]) => method === Method.TurnInterrupt)).toHaveLength(1);
+      expect(host.request.mock.calls.filter(([method]) => method === Method.TurnStart)).toHaveLength(0);
+    } finally {
+      interruptAck.resolve({});
+      await handle.close();
+    }
+    expect(unsubscribe).toHaveBeenCalledOnce();
+  });
+
   // Native can report the denial with a retry, with a terminal notification, or only on completion.
   it.each([
     ['retry', 'old', 'http', 'codex_compaction_model_unavailable'],
@@ -27917,8 +28011,15 @@ describe('CodexAgent turn lifecycle', () => {
     }
   });
 
-  // #11061: new denial classification must retain the shared ACK/cancellation contract.
-  it.each(['success', 'cancel'] as const)('keeps %s authoritative while a denied-model interrupt is pending', async ending => {
+  // Provider rejections share the same ACK/cancellation contract.
+  it.each((['success', 'cancel'] as const).flatMap(ending => [
+    { ending, kind: 'model', error: {
+      message: 'Reconnecting... 1/5', additionalDetails: 'HTTP 403: user not allowed to access model',
+      codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: 403 } },
+    } },
+    { ending, kind: 'quota', error: { message: 'You have hit your usage limit.', codexErrorInfo: 'usageLimitExceeded' as const } },
+    { ending, kind: 'conversation cap', error: { message: 'session_turn_limit_exceeded' } },
+  ]))('keeps $ending authoritative while a $kind rejection interrupt is pending', async ({ ending, error }) => {
     const interruptAck = deferred<Record<string, never>>();
     const agent = new CodexAgent(createDeps());
     const host = installFakeHost(agent, method => method === Method.TurnInterrupt ? interruptAck.promise
@@ -27932,16 +28033,13 @@ describe('CodexAgent turn lifecycle', () => {
       const handlers = host.getThreadHandlers()!;
       const threadId = 'start-thread-id', turnId = 'turn-1';
       handlers.turnStarted?.({ threadId, turn: { id: turnId } });
-      handlers.error?.({ threadId, turnId, willRetry: true, error: {
-        message: 'Reconnecting... 1/5', additionalDetails: 'HTTP 403: user not allowed to access model',
-        codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: 403 } },
-      } });
+      handlers.error?.({ threadId, turnId, willRetry: true, error });
       expect(handle.isTurnRunning?.()).toBe(true);
       if (ending === 'success') handlers.turnCompleted?.({ threadId, turn: { id: turnId, status: 'completed' } });
       else cancellation.abort();
       interruptAck.resolve({});
       await waitForExpectation(() => expect(handle.isTurnRunning?.()).toBe(false));
-      expect(events.some(e => e.type === 'error' && (e.data as { reason?: string }).reason === 'model_unavailable')).toBe(false);
+      expect(events.some(e => e.type === 'error' && (e.data as { isTerminal?: boolean }).isTerminal === true)).toBe(false);
       if (ending === 'success') expect(events.filter(e => e.type === 'done')).toHaveLength(1);
     } finally {
       await handle.close();

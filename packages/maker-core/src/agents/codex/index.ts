@@ -44,6 +44,7 @@ import { structuredPatch } from 'diff';
 import { syncCodexArchiveState } from './archive-state.js';
 import { readCodexThreadMcpServerTools, readCodexThreadMcpServersTools } from './mcp-server-tools.js';
 import { CODEX_ACCOUNT_RATE_LIMITS_TIMEOUT_MS, readAccountRateLimitsWithRefresh } from './app-server/account-rate-limits.js';
+import { SESSION_TURN_LIMIT_REASON } from '../shared/session-turn-limit-error.js';
 
 import {
   BaseAgent,
@@ -9231,6 +9232,7 @@ assertRouteCurrent();
     let reconnectStallCapacityNoticeEmitted = false;
     let reconnectStallTimeoutBudgetMs = CODEX_RECONNECT_STALL_TIMEOUT_MS;
     let unsubscribeUpstreamCapacity: (() => void) | null = null;
+    let unsubscribeSessionTurnLimit: (() => void) | null = null;
     // Keep the reconnect status visible and the provider turn busy until the
     // bounded interrupt handshake settles; otherwise the Desktop
     // auto-resume backoff can admit a new turn while the old server turn is
@@ -9730,7 +9732,8 @@ assertRouteCurrent();
       logLabel?: string;
       ignorePendingTools?: boolean;
       allowPendingTurnStart?: boolean;
-      modelRejectionError?: Parameters<typeof finishCodexSamplingTurn>[4];
+      providerRejectionError?: Parameters<typeof finishCodexSamplingTurn>[4];
+      usageLimit?: boolean;
       errorStatus?: number;
     }): void {
       if (closed) return;
@@ -9744,11 +9747,11 @@ assertRouteCurrent();
       const msSinceLast =
         upstreamIdleLastEventAt > 0 ? Date.now() - upstreamIdleLastEventAt : null;
       const turnId = currentTurnId ?? pendingTurnId;
-      const timeoutReason = opts?.reason ?? 'upstream_response_idle_timeout';
-      const isModelRejection = opts?.modelRejectionError !== undefined;
+      const isProviderRejection = opts?.providerRejectionError !== undefined;
+      const timeoutReason = opts?.reason ?? (isProviderRejection ? undefined : 'upstream_response_idle_timeout');
       const isCapacityStall = timeoutReason === UPSTREAM_OVERLOAD_REASON;
       const deferTurnCleanupUntilInterrupt =
-        isModelRejection || isCapacityStall || timeoutReason === 'codex_reconnect_stalled' ||
+        isProviderRejection || isCapacityStall || timeoutReason === 'codex_reconnect_stalled' ||
         timeoutReason === 'upstream_response_idle_timeout';
       if (deferTurnCleanupUntilInterrupt && !pendingTurnId && turnId) {
         // Keep Session.isTurnRunning() true until the interrupt ACK (or the
@@ -9770,7 +9773,7 @@ assertRouteCurrent();
       const timeoutData = {
         // reason 与 claude-code 侧共用同一稳定 key(renderer i18n 映射,规则 18);
         // message 仅作非 renderer 消费方(IM / orca / 日志)的英文兜底。
-        reason: timeoutReason,
+        ...(timeoutReason ? { reason: timeoutReason } : {}),
         ...(timeoutReason === 'codex_reconnect_stalled' ? {
           ...(reconnectStallAttempt && {
             reconnectAttempt: reconnectStallAttempt.attempt,
@@ -9780,12 +9783,13 @@ assertRouteCurrent();
         } : {}),
         ...(opts?.errorStatus !== undefined ? { errorStatus: opts.errorStatus } : {}),
         ...(opts?.codexErrorInfo ? { codexErrorInfo: opts.codexErrorInfo } : {}),
+        ...(opts?.usageLimit ? { usageLimit: true } : {}),
         message: opts?.message ??
           (`The upstream response has been silent for ${Math.round(idleMs / 1000)}s; ` +
             'the turn was interrupted automatically to avoid hanging forever. ' +
             'You can send the next message to continue.'),
         isTerminal: true,
-        ...(isModelRejection ? { willRetry: false } : {
+        ...(isProviderRejection ? { willRetry: false } : {
           ...(isCapacityStall ? { willRetry: false } : {}),
           idleMs, lastEventType: upstreamIdleLastEventType, msSinceLastEvent: msSinceLast,
         }),
@@ -9793,7 +9797,7 @@ assertRouteCurrent();
       // Publish the failure only after interrupt settles: a late successful
       // completion must win, and recovery must not race the still-running turn.
       const deferTimeoutError =
-        (isModelRejection || isCapacityStall || timeoutReason === 'codex_reconnect_stalled') &&
+        (isProviderRejection || isCapacityStall || timeoutReason === 'codex_reconnect_stalled') &&
         !pendingTurnId && !!turnId;
       const interruptedSend = overloadRetry;
       let timeoutEmitted = false;
@@ -9801,8 +9805,8 @@ assertRouteCurrent();
         if (timeoutEmitted || closed) return;
         timeoutEmitted = true;
         if (!deferTimeoutError || !interruptedSend?.isCancelled()) {
-          const assistantAttemptFailure = isModelRejection && turnId
-            ? finishCodexSamplingTurn(translatorRt, threadId, turnId, 'failed', opts?.modelRejectionError)
+          const assistantAttemptFailure = isProviderRejection && turnId
+            ? finishCodexSamplingTurn(translatorRt, threadId, turnId, 'failed', opts?.providerRejectionError)
             : undefined;
           if (assistantAttemptFailure && turnId) assistantReplyByTurn.delete(turnId);
           eventQueue.push({
@@ -9821,7 +9825,7 @@ assertRouteCurrent();
           });
         }
       };
-      if (deferTimeoutError && !isModelRejection) {
+      if (deferTimeoutError && !isProviderRejection) {
         eventQueue.push({
           type: 'status',
           data: {
@@ -10001,8 +10005,8 @@ assertRouteCurrent();
         // 推过自己的终态 error 并在 close 里解除了订阅,不必再收一遍。
         try {
           await retireUnresponsiveHost(
-            isModelRejection
-              ? 'codex app-server unresponsive: turn/interrupt after model rejection was never acknowledged'
+            isProviderRejection
+              ? 'codex app-server unresponsive: turn/interrupt after provider rejection was never acknowledged'
               : `codex app-server unresponsive: no upstream activity for ${Math.round(idleMs / 1000)}s and turn/interrupt was never acknowledged`,
           );
         } catch (e) {
@@ -10044,6 +10048,22 @@ assertRouteCurrent();
           handleObservedUpstreamCapacity(signal);
         },
       );
+    }
+
+    if (!opts.remoteHostId && sid && this.deps.subscribeCodexSessionTurnLimit) {
+      unsubscribeSessionTurnLimit = this.deps.subscribeCodexSessionTurnLimit(sid, ({ threadId: rejectedThread, turnId }) => {
+        if (closed || rejectedThread !== threadId || !isTurnInFlight || currentTurnId !== turnId
+          || reconnectStallCleanupTurnId === turnId || terminalErroredTurnIds.has(turnId)
+          || skipIfStaleHost('turn/interrupt')) return;
+        const error = { message: 'session_turn_limit_exceeded' };
+        interruptTurnForProviderFailure({
+          reason: SESSION_TURN_LIMIT_REASON,
+          message: error.message,
+          providerRejectionError: error,
+          ignorePendingTools: true,
+          logLabel: 'Codex proxy observed a rejected conversation turn — interrupting current turn',
+        });
+      });
     }
 
     // ── ServerRequest handlers (Phase 2 approval, Phase 5 dismiss-on-mode-change) ──
@@ -14026,25 +14046,35 @@ assertRouteCurrent();
           || targetsPendingTurn
           || targetsIdLessPendingStart;
         // Interrupt only an identified active turn. Generic reconnect notices
-        // and errors without a turn ID do not prove this turn's model was rejected.
+        // and errors without a turn ID do not prove this turn was rejected.
         const downshiftRejection = isTransportError ? undefined
           : previousCompactionModelRejection(params.threadId, params.turnId);
+        const rejection = !isTerminalError && !isTransportError && isTurnInFlight &&
+          params.threadId === threadId && params.turnId && params.turnId === currentTurnId
+          ? classifyCodexError(params.error, downshiftRejection) : undefined;
         if (
-          !isTerminalError && !isTransportError && isTurnInFlight &&
-          params.threadId === threadId && params.turnId && params.turnId === currentTurnId &&
-          isCodexAccessRejectedError(params.error, downshiftRejection)
+          rejection && (rejection.isUsageExhaustion || rejection.reason === SESSION_TURN_LIMIT_REASON
+            || isCodexAccessRejectedError(params.error, downshiftRejection))
         ) {
           if (reconnectStallCleanupTurnId === params.turnId || skipIfStaleHost('turn/interrupt')) return;
           if (overloadRetry?.pendingAutomaticRecovery?.deadTurnId === params.turnId) {
             overloadRetry.pendingAutomaticRecovery = null;
           }
-          const rejection = classifyCodexError(params.error, downshiftRejection);
           interruptTurnForProviderFailure({
             reason: rejection.reason,
             message: rejection.message,
-            logLabel: 'Codex provider rejected model access — interrupting current turn',
+            logLabel: rejection.reason === SESSION_TURN_LIMIT_REASON
+              ? 'Codex conversation turn limit reached — interrupting current turn'
+              : rejection.isUsageExhaustion
+              ? 'Codex account allowance exhausted — interrupting current turn'
+              : 'Codex provider rejected model access — interrupting current turn',
             ignorePendingTools: true,
-            modelRejectionError: params.error,
+            providerRejectionError: params.error,
+            ...(rejection.isUsageExhaustion ? {
+              usageLimit: true,
+              codexErrorInfo: rejection.errorInfoTag,
+              errorStatus: rejection.errorStatus,
+            } : {}),
           });
           return;
         }
@@ -14111,8 +14141,8 @@ assertRouteCurrent();
         // auth 相关错误 (缺失 401 / 无效凭证 marker) 排除: 它们走 auth 修复 UX
         // (「同步登录态」/ 重新登录), 升级成「后端不可达」会抢路径并误导排查
         // (review: PR #715 五轮审核 P1 — 判定与 translator 共用 isAuthRelated*)。
-        // rate-limit / usage-limit (429 / quota) 同样排除 (codex R12 P2):
-        // 那是 provider 让等的正常退避窗口, daemon 的 willRetry 会在窗口后
+        // 短时 rate-limit (429) 同样排除 (codex R12 P2): 明确的额度耗尽已在
+        // 上方走 provider rejection 收口。普通限流是 provider 让等的退避窗口, daemon 会在窗口后
         // 成功; 升级成「后端不可达」+ proxy/VPN 引导既误杀可恢复重试又误导
         // 排查方向。willRetry 透出 (networkRetryNotice) 不受影响, 用户仍能
         // 看到「在限流退避」。
@@ -14331,6 +14361,8 @@ assertRouteCurrent();
       clearReconnectStall();
       try { unsubscribeUpstreamCapacity?.(); } catch { /* ignore */ }
       unsubscribeUpstreamCapacity = null;
+      try { unsubscribeSessionTurnLimit?.(); } catch { /* ignore */ }
+      unsubscribeSessionTurnLimit = null;
       resetUpstreamIdleForTurnEnd();
       unregisterCodexMcpContext(threadId);
       unregisterDescendantCodexMcpContexts();

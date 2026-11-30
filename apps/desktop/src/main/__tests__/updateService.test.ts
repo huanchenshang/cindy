@@ -209,6 +209,7 @@ function setArch(value: string): void {
 }
 
 async function freshUpdateService(platform: NodeJS.Platform, arch: string = originalArch) {
+  // reset-modules: each simulated app launch needs fresh staged-patch and timer state.
   vi.resetModules();
   setPlatform(platform);
   setArch(arch);
@@ -322,6 +323,43 @@ afterEach(() => {
 });
 
 describe.sequential('updateService', () => {
+describe('manual application update checks', () => {
+  // 测试价值：经 initUpdateService / 真实 IPC 验证本次用户要求的手动更新策略。
+  // 现有用例只测显式检查与安装，未覆盖无人操作时的联网、下载。
+  // 最小失败输入：可用新版本 + 启动 IPC / 跨过首次及周期检查时间；unit，假时钟无真实等待。
+  it.each(['win32', 'darwin', 'linux'] as const)(
+    'does not check or download on %s startup or during background time, but permits a manual check',
+    async (platform) => {
+      readAutoUpdateSettings.mockReturnValue({ autoRelaunchOnIdle: false });
+      fetchManifest.mockResolvedValue(platform === 'linux' ? linuxInstallerManifest() : updateManifest());
+      download.mockImplementation(async ({ targetPath }: { targetPath: string }) => {
+        fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+        fs.writeFileSync(targetPath, 'update');
+        return { path: targetPath, size: 123 };
+      });
+      const service = await freshUpdateService(platform);
+      service.initUpdateService();
+      try {
+        await expect(ipcHandlers.get('update-check-startup')?.()).resolves.toEqual({
+          hasUpdate: false, action: 'none',
+        });
+        await vi.advanceTimersByTimeAsync(2 * 60 * 60 * 1000);
+        expect(fetchManifest).not.toHaveBeenCalled();
+        expect(download).not.toHaveBeenCalled();
+        expect(service.getUpdateStatus()).toBe('idle');
+        expect(spawnProcess).not.toHaveBeenCalled();
+
+        await expect(ipcHandlers.get('update-check-now')?.()).resolves.toEqual({ result: 'ready' });
+        expect(fetchManifest).toHaveBeenCalledOnce();
+        expect(download).toHaveBeenCalledOnce();
+        expect(service.getUpdateStatus()).toBe('ready');
+      } finally {
+        service.stopUpdateService();
+      }
+    },
+  );
+});
+
 describe('installation version repair scope', () => {
   it.each(['darwin', 'linux'] as const)('does not add metadata work to %s startup', async (platform) => {
     const service = await freshUpdateService(platform);
@@ -996,30 +1034,8 @@ function updateManifest(version = '0.0.65', hotfixFile?: string) {
   };
 }
 
-async function runStartupUpdate(
-  options: {
-    idleState?: 'active' | 'idle' | 'locked' | 'unknown';
-    enabled?: boolean;
-    busy?: boolean;
-    platform?: NodeJS.Platform;
-  } = {},
-) {
-  vi.useFakeTimers();
-  powerMonitorGetSystemIdleState.mockReturnValue(options.idleState ?? 'idle');
-  readAutoUpdateSettings.mockReturnValue({
-    autoRelaunchOnIdle: options.enabled ?? true,
-  });
-  fetchManifest.mockResolvedValue(
-    options.platform === 'linux' ? linuxInstallerManifest() : updateManifest(),
-  );
-  download.mockImplementation(async ({ targetPath }: { targetPath: string }) => {
-    fs.mkdirSync(path.join(TEST_USER_DATA, 'updates'), { recursive: true });
-    fs.writeFileSync(targetPath, 'update');
-    return { path: targetPath, size: 123 };
-  });
-
-  const service = await freshUpdateService(options.platform ?? 'darwin');
-  if (options.busy) service.setUpdateAutoRelaunchBusyProbe(() => true);
+async function runStartupUpdate(platform: NodeJS.Platform = 'darwin') {
+  const service = await freshUpdateService(platform);
   service.initUpdateService();
   const handler = ipcHandlers.get('update-check-startup');
   if (!handler) throw new Error('update-check-startup handler not registered');
@@ -1249,24 +1265,13 @@ describe('checkForUpdate Linux installer flow', () => {
     }
   });
 
-  it.each([
-    { name: 'a system .deb', recognized: null, strict: null, missingTools: [], action: 'none' },
-    { name: 'a passwordless system .deb', recognized: null, strict: null, missingTools: [], preauthorized: true, action: 'relaunch' },
-    { name: 'a user install', recognized: userInstall, strict: userInstall, missingTools: [], action: 'relaunch' },
-    // The splash waits once a relaunch is accepted, so a preflight that would
-    // fail after acceptance must keep startup on the normal path instead.
-    { name: 'a user install missing bsdtar', recognized: userInstall, strict: userInstall, missingTools: ['bsdtar'], action: 'none' },
-  ])('applies a staged Linux update at startup only for $name', async ({ recognized, strict, missingTools, preauthorized, action }) => {
+  it('does not apply a Linux update during startup', async () => {
     checkDebianManagedInstallation.mockReturnValue({ status: 'managed' });
-    isLinuxPkexecPreauthorized.mockReturnValue(preauthorized ?? false);
-    recognizeLinuxUserInstallation.mockReturnValue(recognized);
-    findLinuxUserInstallation.mockReturnValue(strict);
-    missingLinuxUserInstallTools.mockReturnValue(missingTools);
-    await expect(runStartupUpdate({ platform: 'linux' })).resolves.toMatchObject({
-      hasUpdate: true,
-      action,
-      version: '0.0.65',
-    });
+    recognizeLinuxUserInstallation.mockReturnValue(userInstall);
+    findLinuxUserInstallation.mockReturnValue(userInstall);
+    await expect(runStartupUpdate('linux')).resolves.toEqual({ hasUpdate: false, action: 'none' });
+    expect(fetchManifest).not.toHaveBeenCalled();
+    expect(download).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -1530,16 +1535,17 @@ describe('native architecture switch for Rosetta-translated macOS builds', () =>
     expect(download).not.toHaveBeenCalled();
   });
 
-  it('keeps a staged arm64 switch across an offline restart and clears it once native', async () => {
+  it('does not inspect or apply a staged arm64 switch during an offline restart', async () => {
     fetchManifest.mockResolvedValue(null);
     runningTranslated.mockReturnValue(true);
     const patchPath = stagePatch({ targetArch: 'arm64' });
     let service = await freshUpdateService('darwin', 'x64');
     service.initUpdateService();
     try {
-      await expect(ipcHandlers.get('update-check-startup')?.()).resolves.toMatchObject({
-        hasUpdate: true, action: 'relaunch', version: '0.0.64',
+      await expect(ipcHandlers.get('update-check-startup')?.()).resolves.toEqual({
+        hasUpdate: false, action: 'none',
       });
+      expect(fs.existsSync(patchPath)).toBe(true);
     } finally {
       service.stopUpdateService();
     }
@@ -1548,8 +1554,10 @@ describe('native architecture switch for Rosetta-translated macOS builds', () =>
     service = await freshUpdateService('darwin', 'arm64');
     service.initUpdateService();
     try {
-      await expect(ipcHandlers.get('update-check-startup')?.()).resolves.toMatchObject({ hasUpdate: false });
-      expect(fs.existsSync(patchPath)).toBe(false);
+      await expect(ipcHandlers.get('update-check-startup')?.()).resolves.toEqual({
+        hasUpdate: false, action: 'none',
+      });
+      expect(fs.existsSync(patchPath)).toBe(true);
     } finally {
       service.stopUpdateService();
     }
@@ -1606,15 +1614,11 @@ describe('app update forward-only policy', () => {
       service.initUpdateService();
       try {
         const handler = ipcHandlers.get('update-check-startup');
-        await expect(handler?.()).resolves.toMatchObject({
-          hasUpdate: false,
-          action: 'none',
-          error: 'manifest_failed',
-        });
+        await expect(handler?.()).resolves.toEqual({ hasUpdate: false, action: 'none' });
         expect(service.getUpdateStatus()).toBe('idle');
-        expect(fs.existsSync(patchPath)).toBe(false);
-        expect(fs.existsSync(path.join(updatesDir, 'patch-info.json'))).toBe(false);
-        expect(fs.existsSync(flagPath)).toBe(false);
+        expect(fs.existsSync(patchPath)).toBe(true);
+        expect(fs.existsSync(path.join(updatesDir, 'patch-info.json'))).toBe(true);
+        expect(fs.existsSync(flagPath)).toBe(true);
       } finally {
         service.stopUpdateService();
       }
@@ -1642,12 +1646,8 @@ describe('app update forward-only policy', () => {
     service.initUpdateService();
     try {
       const handler = ipcHandlers.get('update-check-startup');
-      await expect(handler?.()).resolves.toMatchObject({
-        hasUpdate: true,
-        action: 'relaunch',
-        version: '0.0.65',
-      });
-      expect(service.getUpdateStatus()).toBe('ready');
+      await expect(handler?.()).resolves.toEqual({ hasUpdate: false, action: 'none' });
+      expect(service.getUpdateStatus()).toBe('idle');
       expect(fs.existsSync(patchPath)).toBe(true);
     } finally {
       service.stopUpdateService();
@@ -1675,13 +1675,10 @@ describe('app update forward-only policy', () => {
     service.initUpdateService();
     try {
       const handler = ipcHandlers.get('update-check-startup');
-      await expect(handler?.()).resolves.toMatchObject({
-        hasUpdate: false,
-        action: 'none',
-      });
+      await expect(handler?.()).resolves.toEqual({ hasUpdate: false, action: 'none' });
       expect(download).not.toHaveBeenCalled();
-      expect(fs.existsSync(patchPath)).toBe(false);
-      expect(fs.existsSync(path.join(updatesDir, 'patch-info.json'))).toBe(false);
+      expect(fs.existsSync(patchPath)).toBe(true);
+      expect(fs.existsSync(path.join(updatesDir, 'patch-info.json'))).toBe(true);
     } finally {
       service.stopUpdateService();
     }
@@ -1708,13 +1705,10 @@ describe('app update forward-only policy', () => {
     service.initUpdateService();
     try {
       const handler = ipcHandlers.get('update-check-startup');
-      await expect(handler?.()).resolves.toMatchObject({
-        hasUpdate: false,
-        action: 'none',
-      });
+      await expect(handler?.()).resolves.toEqual({ hasUpdate: false, action: 'none' });
       expect(service.getUpdateStatus()).toBe('idle');
-      expect(fs.existsSync(patchPath)).toBe(false);
-      expect(fs.existsSync(path.join(updatesDir, 'patch-info.json'))).toBe(false);
+      expect(fs.existsSync(patchPath)).toBe(true);
+      expect(fs.existsSync(path.join(updatesDir, 'patch-info.json'))).toBe(true);
     } finally {
       service.stopUpdateService();
     }
@@ -1851,50 +1845,16 @@ describe('app update forward-only policy', () => {
 });
 
 describe('startup update relaunch safety', () => {
-  // Startup/splash auto-applies a staged patch as soon as it is ready — the
-  // historic behavior restored deliberately (owner-approved). A fresh launch has
-  // no in-flight agent turn / schedule to protect, so the startup gate skips the
-  // idle/busy/user-active checks that guard the *background* auto-relaunch and
-  // keeps only the essentials (disabled / dev / not-ready / relaunching).
-  it('auto-applies a staged startup update as soon as it is ready', async () => {
-    await expect(runStartupUpdate()).resolves.toMatchObject({
-      hasUpdate: true,
-      action: 'relaunch',
-      version: '0.0.65',
-    });
-  });
-
-  it.each(['idle', 'active', 'unknown', 'locked'] as const)(
-    'auto-applies at startup regardless of system idle state (%s)',
-    async (idleState) => {
-      await expect(runStartupUpdate({ idleState })).resolves.toMatchObject({
-        hasUpdate: true,
-        action: 'relaunch',
-        version: '0.0.65',
-      });
+  it.each(['darwin', 'win32', 'linux'] as const)(
+    'does not check or apply a staged update during %s startup',
+    async (platform) => {
+      fetchManifest.mockResolvedValue(platform === 'linux' ? linuxInstallerManifest() : updateManifest());
+      await expect(runStartupUpdate(platform)).resolves.toEqual({ hasUpdate: false, action: 'none' });
+      expect(fetchManifest).not.toHaveBeenCalled();
+      expect(download).not.toHaveBeenCalled();
+      expect(spawnProcess).not.toHaveBeenCalled();
     },
   );
-
-  it('auto-applies at startup even when agent tasks are busy', async () => {
-    await expect(runStartupUpdate({ busy: true })).resolves.toMatchObject({
-      action: 'relaunch',
-    });
-  });
-
-  it('auto-applies startup updates even when idle auto-install is disabled', async () => {
-    await expect(runStartupUpdate({ enabled: false })).resolves.toMatchObject({
-      hasUpdate: true,
-      action: 'relaunch',
-      version: '0.0.65',
-    });
-  });
-
-  it('never runs the startup update flow (nor the native updater) on a dev build', async () => {
-    // The handler bails before any update work in dev (updater can't replace a
-    // forge/dev instance); the startup gate's `dev` branch is defense-in-depth.
-    isDev.mockReturnValue(true);
-    await expect(runStartupUpdate()).resolves.toMatchObject({ hasUpdate: false, action: 'none' });
-  });
 
   it('keeps startup and manual relaunch IPC paths separate', async () => {
     vi.useFakeTimers();
@@ -1915,23 +1875,27 @@ describe('startup update relaunch safety', () => {
       // Manual "立即重启" path stays a separate, unguarded listener.
       expect(ipcListeners.get('update-relaunch')).toBeTypeOf('function');
 
-      await expect(startupHandler?.()).resolves.toMatchObject({ action: 'relaunch' });
+      await expect(startupHandler?.()).resolves.toEqual({ hasUpdate: false, action: 'none' });
+      expect(service.getUpdateStatus()).toBe('idle');
 
-      // Startup/Splash relaunch is independent from the background idle setting.
+      // An explicit check remains available after startup has completed.
       readAutoUpdateSettings.mockReturnValue({ autoRelaunchOnIdle: false });
+      await expect(ipcHandlers.get('update-check-now')?.()).resolves.toEqual({ result: 'ready' });
       expect(service.getUpdateStatus()).toBe('ready');
     } finally {
       service.stopUpdateService();
     }
   });
 
-  /** Boots the startup flow (staging a patch) and hands back the live module. */
+  /** Stages a patch through the explicit manual check and hands back the live module. */
   async function bootWithStagedPatch(options: {
     enabled?: boolean;
     manifest?: ReturnType<typeof updateManifest>;
   } = {}) {
     vi.useFakeTimers();
-    readAutoUpdateSettings.mockReturnValue({ autoRelaunchOnIdle: options.enabled ?? true });
+    // Keep staging separate from idle installation; the helper's callers then
+    // choose whether a ready patch should count as an imminent relaunch.
+    readAutoUpdateSettings.mockReturnValue({ autoRelaunchOnIdle: false });
     fetchManifest.mockResolvedValue(options.manifest ?? updateManifest());
     download.mockImplementation(async ({ targetPath }: { targetPath: string }) => {
       fs.mkdirSync(path.join(TEST_USER_DATA, 'updates'), { recursive: true });
@@ -1941,9 +1905,8 @@ describe('startup update relaunch safety', () => {
 
     const service = await freshUpdateService('darwin');
     service.initUpdateService();
-    const handler = ipcHandlers.get('update-check-startup');
-    if (!handler) throw new Error('update-check-startup handler not registered');
-    await handler();
+    await service.checkForUpdate(options.manifest ?? updateManifest());
+    readAutoUpdateSettings.mockReturnValue({ autoRelaunchOnIdle: options.enabled ?? true });
     return service;
   }
 
@@ -2671,17 +2634,11 @@ describe('startup update relaunch safety', () => {
     try {
       const handler = ipcHandlers.get('update-check-startup');
       expect(handler).toBeTypeOf('function');
-      await expect(handler?.()).resolves.toMatchObject({
-        hasUpdate: false,
-        action: 'none',
-        error: 'manifest_failed',
-      });
+      await expect(handler?.()).resolves.toEqual({ hasUpdate: false, action: 'none' });
       expect(service.getUpdateStatus()).toBe('idle');
-      await vi.waitFor(() => {
-        expect(fs.existsSync(path.join(updatesDir, 'patch-info.json'))).toBe(false);
-        expect(fs.existsSync(path.join(updatesDir, 'xdt-maker-0.0.65.zip'))).toBe(false);
-        expect(fs.existsSync(flagPath)).toBe(false);
-      });
+      expect(fs.existsSync(path.join(updatesDir, 'patch-info.json'))).toBe(true);
+      expect(fs.existsSync(path.join(updatesDir, 'xdt-maker-0.0.65.zip'))).toBe(true);
+      expect(fs.existsSync(flagPath)).toBe(true);
     } finally {
       service.stopUpdateService();
     }
@@ -2689,7 +2646,7 @@ describe('startup update relaunch safety', () => {
 });
 
 describe('Windows updater prerequisites', () => {
-  it('defers the first startup relaunch and exposes the prerequisite error', async () => {
+  it('does not check for or apply updates during startup when prerequisites are missing', async () => {
     vi.useFakeTimers();
     checkWindowsUpdaterPrerequisites.mockReturnValue({
       satisfied: false,
@@ -2706,16 +2663,10 @@ describe('Windows updater prerequisites', () => {
     service.initUpdateService();
     try {
       const startupHandler = ipcHandlers.get('update-check-startup');
-      await expect(startupHandler?.()).resolves.toMatchObject({
-        hasUpdate: true,
-        action: 'none',
-        version: '0.0.65',
-      });
-      expect(ipcHandlers.get('update-get-status')?.()).toMatchObject({
-        status: 'ready',
-        version: '0.0.65',
-        errorCode: 'windows_vc_runtime_missing',
-      });
+      await expect(startupHandler?.()).resolves.toEqual({ hasUpdate: false, action: 'none' });
+      expect(ipcHandlers.get('update-get-status')?.()).toMatchObject({ status: 'idle' });
+      expect(fetchManifest).not.toHaveBeenCalled();
+      expect(download).not.toHaveBeenCalled();
       expect(spawnProcess).not.toHaveBeenCalled();
       expect(service.isUpdateRelaunchImminent()).toBe(false);
     } finally {

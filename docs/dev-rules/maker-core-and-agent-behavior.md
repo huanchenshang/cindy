@@ -543,6 +543,32 @@ sessionRunningRetry 就停。每次因 replacement 关闭而重新入队都计�
 刚放回队列的 active 项重复计数。等待发送结果本身不重复计数，耗尽后恢复原错误并停止交棒。
 用户显式关闭 / 停止仍取消。连续失败上限与人工介入周期硬上限止损，额度耗尽才把 Continue 交还用户。
 
+Codex 对当前根线程、当前轮明确的额度耗尽（`usageLimitExceeded`、`sessionBudgetExceeded`
+或错误正文中的确定性额度／预算耗尽）即使带 `willRetry: true`，也通过既有的有界
+`turn/interrupt` 收口。确认中断或完成原有清理后，才发送一次终态错误与非运行状态；
+保留限额信号供宿主决定是否等重置，不改写成网络超时或上下文超限，不重放用户输入。
+中断等待期间的权威成功或用户取消优先；拒绝只归属当前轮次，不凭同账号快照停止
+其他任务，中断失败沿用既有清理边界。普通 429、
+`rateLimitExceeded` 或未说明额度耗尽的重连仍交给原生退避，不能仅凭账号余量快照
+或不透明的附加详情停止任务。回归见 `agents/codex/index.test.ts` 的 quota-settlement
+与 `translator.test.ts` 的额度分类用例。
+
+单会话轮数上限与账号额度分别处理：Codex 收到确定的
+`session_turn_limit_exceeded`、`cindy_round_compaction_required`，或上游明确的
+“100 model turns，需 compact/new”诊断时，标为 `session-turn-limit`，不等待账号
+额度重置。代理也在最终 HTTP／SSE 错误响应处观察这类拒绝，包括本地协议适配器与
+HTTP 4xx，避免原生静默重试、没有错误通知时一直显示运行中。观察保持响应字节不变，
+只向 maker-core 提供请求准入时冻结的根线程和轮次标识；标识缺失、子线程、旧轮次、
+已替换线程与正文引用诊断不触发中断，不新增轮数计数或上游探测请求。
+
+当前轮仍沿有界 `turn/interrupt` 收口，权威成功和用户停止优先。Desktop 本机 Codex
+任务随后复用已有上下文交接，将完成的工具结果保留在新上下文中，仅发送既有
+CONTINUE 指令继续，不重放原始用户请求；持久交接沿用 `native-session-recovery`。
+每条原始输入最多自动交接一次，失败保留正常错误／重试入口；外部派单、远程执行
+与仍有后台任务的会话遵守原有恢复归属和运行状态保护。Node Host 接入同一拒绝收口，
+自动交接仍受原有种类放行门控制。压缩响应或未知错误格式不凭猜测产生拒绝回执。
+回归由 `codexProxyHost.test.ts`、proxy 的 `oversized-request-server.test.ts`、
+Codex 生命周期及 `contextOverflowRollover.test.ts` 覆盖。
 
 > **适用范围与增量原则**：Agent 能力归属（下节 1）与代码优先确定性（下节 2）按增量
 > 适用——约束新增和正在修改的代码，不要求为统一形式专项重构存量。但**核心指标不变量

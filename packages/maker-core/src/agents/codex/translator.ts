@@ -25,6 +25,7 @@ import { nativeToolMediaFields, type NativeToolMedia } from '@cindy/maker-shared
 
 import {
   extractNonSecretErrorSignals,
+  matchesDeterministicUsageExhaustionText,
   isProviderSafetyRefusalError,
   PROVIDER_SAFETY_REFUSAL_REASON,
   redactSensitiveText,
@@ -58,6 +59,7 @@ import {
   isContextOverflowErrorMessage,
 } from '../shared/context-overflow-error.js';
 import { isRemoteCompactEncryptedContentError, REMOTE_COMPACT_ENCRYPTED_CONTENT_REASON } from '../shared/remote-compact-encrypted-error.js';
+import { SESSION_TURN_LIMIT_REASON, isSessionTurnLimitErrorMessage } from '../shared/session-turn-limit-error.js';
 import { commandExecutionDisplayInput, type CommandExecutionDisplayInput } from './command-display.js';
 import { annotateSandboxInitFailure } from './sandbox-init-failure.js';
 import { codexResponseSampledTokens } from './app-server/response-timing.js';
@@ -865,6 +867,8 @@ export interface ClassifiedCodexError {
   errorInfoTag?: string;
   usageLimit: boolean;
   isCapacityError: boolean;
+  /** Explicit exhausted allowance/budget, distinct from transient 429 backoff. */
+  isUsageExhaustion: boolean;
   reason?: string;
   data: Record<string, unknown> & { message: string };
 }
@@ -998,7 +1002,7 @@ export function classifyCodexError(
     // Keep the existing provider-explanation renderer and its actionable links.
     const message = JSON.stringify({ error: { code: 'ACCOUNT_SHARING_ACCESS_DENIED', message: accountDenial.message } });
     return {
-      message, usageLimit: false, isCapacityError: false,
+      message, usageLimit: false, isCapacityError: false, isUsageExhaustion: false,
       reason: CODEX_ACCOUNT_ACCESS_DENIED_REASON,
       data: { message, reason: CODEX_ACCOUNT_ACCESS_DENIED_REASON, willRetry: false },
     };
@@ -1013,6 +1017,7 @@ export function classifyCodexError(
       ...(errorInfoTag !== undefined ? { errorInfoTag } : {}),
       usageLimit: false,
       isCapacityError: false,
+      isUsageExhaustion: false,
       reason,
       data: {
         message,
@@ -1058,11 +1063,24 @@ export function classifyCodexError(
     ? null
     : parseOverloadError(message, signals.errorStatus, errorInfoTag);
   const isCapacityError = overload?.kind === 'capacity';
+  const isSessionTurnLimit = !isSafetyRefusal && overload === null
+    && errorInfoTag !== 'unauthorized' && errorInfoTag !== 'usageLimitExceeded'
+    && errorInfoTag !== 'sessionBudgetExceeded'
+    && !isAuthRelatedErrorMessage(rawMessage, errorStatus)
+    && isSessionTurnLimitErrorMessage(compactClassifyText);
+  // Native can keep retrying even after the account or task budget is exhausted.
+  // A bare 429/rateLimitExceeded still belongs to native backoff; only explicit
+  // exhaustion may stop the current turn. Do not infer it from opaque details.
+  const isUsageExhaustion = !isSafetyRefusal && !isSessionTurnLimit && overload === null
+    && errorInfoTag !== 'unauthorized' && errorInfoTag !== 'contextWindowExceeded'
+    && !isAuthRelatedErrorMessage(rawMessage, errorStatus)
+    && (errorInfoTag === 'usageLimitExceeded' || errorInfoTag === 'sessionBudgetExceeded'
+      || matchesDeterministicUsageExhaustionText(rawMessage));
   // 过载文案常顺带一句 rate limit exceeded（如 Kimi 的 `rate limit exceeded: The
   // engine is currently overloaded`）。那是容量问题，不是账号用量上限：保留
   // usageLimit 会让续跑判定拒掉这一轮，也让限额自动继续误接管。
-  const usageLimit = !isSafetyRefusal && signals.usageLimit && overload === null;
-  const reason = isSafetyRefusal
+  const usageLimit = !isSafetyRefusal && !isSessionTurnLimit && (signals.usageLimit || isUsageExhaustion) && overload === null;
+  const reason = isSessionTurnLimit ? SESSION_TURN_LIMIT_REASON : isUsageExhaustion ? undefined : isSafetyRefusal
     ? PROVIDER_SAFETY_REFUSAL_REASON
     : isCapacityError
       ? UPSTREAM_OVERLOAD_REASON
@@ -1091,6 +1109,7 @@ export function classifyCodexError(
     ...(errorInfoTag !== undefined ? { errorInfoTag } : {}),
     usageLimit,
     isCapacityError,
+    isUsageExhaustion,
     ...(reason ? { reason } : {}),
     data: {
       message,

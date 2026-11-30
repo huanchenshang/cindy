@@ -116,9 +116,6 @@
     "apps/desktop/src/main/__tests__/updaterUi.test.ts": {
       "sourceReads": 1
     },
-    "apps/desktop/src/main/__tests__/updateService.test.ts": {
-      "resetModules": 1
-    },
     "apps/desktop/src/main/__tests__/usageBroadcasterXaiSubscription.test.ts": {
       "resetModules": 1
     },

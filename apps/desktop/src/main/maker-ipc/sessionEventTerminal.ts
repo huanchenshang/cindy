@@ -37,6 +37,7 @@ import {
   createContextOverflowRollover,
   isContextOverflowErrorData,
   isOversizedHistoryErrorData,
+  isSessionTurnLimitErrorData,
   isUnsupportedRequestOptionErrorData,
 } from './contextOverflowRollover.js';
 import { isTerminalTurnErrorEvent, type SessionListActivityTracker } from './sessionTurnActivityTracker.js';
@@ -312,6 +313,7 @@ export function finishSessionTerminalEvent(
       isTerminalTurnErrorEvent: event => isTerminalTurnErrorEvent(event),
       isContextOverflowErrorData: data => isContextOverflowErrorData(data),
       isOversizedHistoryErrorData: data => isOversizedHistoryErrorData(data),
+      isSessionTurnLimitErrorData: data => isSessionTurnLimitErrorData(data),
       isUnsupportedRequestOptionErrorData: data => isUnsupportedRequestOptionErrorData(data),
       reserveTurnErrorPersistId: (...args) => reserveTurnErrorPersistId(...args),
       releaseReservedTurnErrorPersistId: (...args) => releaseReservedTurnErrorPersistId(...args),

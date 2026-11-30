@@ -13,6 +13,7 @@ export interface ContextRecoveryTerminalPorts {
   isTerminalTurnErrorEvent: typeof isTerminalTurnErrorEvent;
   isContextOverflowErrorData: typeof rollover.isContextOverflowErrorData;
   isOversizedHistoryErrorData: typeof rollover.isOversizedHistoryErrorData;
+  isSessionTurnLimitErrorData: typeof rollover.isSessionTurnLimitErrorData;
   isUnsupportedRequestOptionErrorData: typeof rollover.isUnsupportedRequestOptionErrorData;
   reserveTurnErrorPersistId: typeof persist.reserveTurnErrorPersistId;
   releaseReservedTurnErrorPersistId: typeof persist.releaseReservedTurnErrorPersistId;
@@ -49,6 +50,7 @@ export function claimContextRecoveryTerminal(ports: ContextRecoveryTerminalPorts
             ...(input.inputClientId ? { inputClientId: input.inputClientId } : {}),
           }, ports.isContextOverflowErrorData(attributedEvent.data)
             || ports.isOversizedHistoryErrorData(attributedEvent.data)
+            || ports.isSessionTurnLimitErrorData(attributedEvent.data)
             || ports.isUnsupportedRequestOptionErrorData(attributedEvent.data)) ?? 'idle')
         : 'idle';
   return overflowClaim;

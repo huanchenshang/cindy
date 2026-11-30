@@ -94,6 +94,7 @@ export {
   isContextOverflowErrorMessage,
 } from './shared/context-overflow-error.js';
 export { isRemoteCompactEncryptedContentError, REMOTE_COMPACT_ENCRYPTED_CONTENT_REASON } from './shared/remote-compact-encrypted-error.js';
+export { SESSION_TURN_LIMIT_REASON, isSessionTurnLimitErrorMessage } from './shared/session-turn-limit-error.js';
 export { isDeterministicHostCompactFailure } from './shared/auto-compact-controller.js';
 // ErrorBanner 用人话替换 LiteLLM / Responses 空壳流中断,不驱动自动续跑。
 export {
