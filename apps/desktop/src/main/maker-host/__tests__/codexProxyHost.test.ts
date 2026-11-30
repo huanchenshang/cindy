@@ -11313,7 +11313,7 @@ it('reports a conversation cap from the final response before stream end and iso
     expect(limited).toHaveBeenCalledTimes(3);
     const stale = response('limited-root', 'application/json');
     host.unregister('limited-task');
-    const ended = once(stale, 'end'); stale.end(refusal); await ended;
+    const staleEnded = once(stale, 'end'); stale.end(refusal); await staleEnded;
     expect(limited).toHaveBeenCalledTimes(3);
     expect(healthy).not.toHaveBeenCalled();
   } finally {
