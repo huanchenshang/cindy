@@ -28019,7 +28019,7 @@ describe('CodexAgent turn lifecycle', () => {
     } },
     { ending, kind: 'quota', error: { message: 'You have hit your usage limit.', codexErrorInfo: 'usageLimitExceeded' as const } },
     { ending, kind: 'conversation cap', error: { message: 'session_turn_limit_exceeded' } },
-  ])))('keeps $ending authoritative while a $kind rejection interrupt is pending', async ({ ending, error }) => {
+  ]))('keeps $ending authoritative while a $kind rejection interrupt is pending', async ({ ending, error }) => {
     const interruptAck = deferred<Record<string, never>>();
     const agent = new CodexAgent(createDeps());
     const host = installFakeHost(agent, method => method === Method.TurnInterrupt ? interruptAck.promise
