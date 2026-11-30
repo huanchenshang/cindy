@@ -1,6 +1,6 @@
 import { Agent, createServer, request } from 'node:http';
 import { readFile } from 'node:fs/promises';
-import { PassThrough } from 'node:stream';
+import { PassThrough, Transform } from 'node:stream';
 import { gzipSync } from 'node:zlib';
 import { afterEach, expect, it, vi } from 'vitest';
 import { createAnthropicCompatProxy } from './server.js';
@@ -13,6 +13,40 @@ const recoverInlineAttachments = (body: Parameters<typeof recover>[0], limit: nu
 
 const cleanup: Array<() => Promise<void>> = [];
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); await closeTestConnections(); });
+
+// Regression: HTTP failures skipped the response guard, hiding conversation-cap
+// refusals from host observers. Existing response tests cover only success.
+// Unit tier, public proxy + loopback fixtures; no external service or real wait.
+it.each(['upstream', 'local-adapter'] as const)('observes a %s HTTP refusal without applying output enforcement or changing bytes', async source => {
+  const body = '{"error":{"code":"session_turn_limit_exceeded"}}';
+  const upstream = createServer((req, res) => {
+    req.resume(); req.on('end', () => { res.writeHead(429, { 'content-type': 'application/json' }); res.end(body); });
+  });
+  const port = await listenOnAvailableLoopbackPort(upstream);
+  cleanup.push(() => new Promise(resolve => upstream.close(() => resolve())));
+  const observed: Buffer[] = [];
+  const enforce = vi.fn(() => new PassThrough());
+  const observe = vi.fn((headers: Readonly<Record<string, number | string | string[] | undefined>>) => {
+    expect(headers['content-type']).toBe('application/json');
+    return new Transform({ transform(chunk: Buffer, _encoding, callback) { observed.push(chunk); callback(null, chunk); } });
+  });
+  const localHandler: LocalRequestHandler = async ({ res }) => {
+    res.writeHead(429, { 'content-type': 'application/json' }); res.end(body);
+  };
+  const proxy = await createAnthropicCompatProxy({
+    upstream: 'http://127.0.0.1:' + port, transformRequest: [],
+    requestGuard: () => ({ transformBody: body => body, response: enforce, errorResponse: observe }),
+    ...(source === 'local-adapter' ? { routingTransform: () => ({ localHandler }) } : {}),
+  });
+  cleanup.push(() => proxy.dispose());
+  const response = await fetch(proxy.url + '/v1/responses', { method: 'POST',
+    headers: { 'content-type': 'application/json' }, body: '{"input":[]}' });
+  expect(response.status).toBe(429);
+  expect(await response.text()).toBe(body);
+  expect(Buffer.concat(observed).toString()).toBe(body);
+  expect(observe).toHaveBeenCalledOnce();
+  expect(enforce).not.toHaveBeenCalled();
+});
 
 // PR #10663: ingress recovery caches a parsed body before the text-only guard.
 // Existing ingress tests did not combine a guard with a local parsed-body bridge.

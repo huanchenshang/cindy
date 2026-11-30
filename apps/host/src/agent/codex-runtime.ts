@@ -402,6 +402,7 @@ export function createHostCodexRuntime(options: {
     getRejectedCodexDownshiftModel: proxy.getRejectedCodexDownshiftModel,
     getObservedCodexUpstreamCapacity: proxy.getObservedCodexUpstreamCapacity,
     subscribeCodexUpstreamCapacity: proxy.subscribeCodexUpstreamCapacity,
+    subscribeCodexSessionTurnLimit: proxy.subscribeCodexSessionTurnLimit,
     armCodexHttpRecovery: proxy.armCodexHttpRecovery,
     registerCodexChildThreadForParent: ({ parentThreadId, childThreadId }) => { check(); proxy.registerChildThread(parentThreadId, childThreadId); },
   } satisfies Partial<AgentDeps>;

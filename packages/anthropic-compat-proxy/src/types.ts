@@ -288,6 +288,9 @@ export interface ProxyOptions {
     // Egress receives the resolved route; ingress has no upstream yet.
     transformBody: (body: Buffer, ctx?: RequestTransformCtx) => Buffer;
     response: (headers: Readonly<Record<string, number | string | string[] | undefined>>) => Transform;
+    /** Optional observation of HTTP failures, including local adapters. Output
+     * enforcement stays bypassed; observers must preserve the response bytes. */
+    errorResponse?: (headers: Readonly<Record<string, number | string | string[] | undefined>>) => Transform | null;
   } | null;
   /** Optional message enforcement. Requires uncompressed RFC6455 negotiation. */
   webSocketTransforms?: (ctx: { url: string; headers: Readonly<Record<string, string>> }) => {

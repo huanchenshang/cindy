@@ -88,6 +88,7 @@ describe('holdsContextRecoveryBroadcast', () => {
     ['previous compaction model denied', { reason: CODEX_COMPACTION_MODEL_UNAVAILABLE_REASON }],
     ['context overflow', { reason: CONTEXT_OVERFLOW_REASON, message: 'prompt is too long' }],
     ['oversized history', { reason: CODEX_HISTORY_OVERSIZED_REASON, message: 'history too large' }],
+    ['conversation turn limit', { reason: 'session-turn-limit', message: 'session_turn_limit_exceeded' }],
     ['unsupported request option', { reason: UNSUPPORTED_REQUEST_OPTION_REASON, message: 'option refused' }],
   ])('holds a terminal %s error of a local task', (_kind, data) => {
     expect(holdsContextRecoveryBroadcast(local, error(data))).toBe(true);
@@ -2491,7 +2492,10 @@ describe('createContextOverflowRollover', () => {
     expect(deps.commitRebuild).not.toHaveBeenCalled();
   });
 
-  it('rebuilds oversized history after tool execution and continues without replaying the request', async () => {
+  // Unit regression: a turn cap must keep already completed side effects in
+  // the handoff and send only CONTINUE. Existing overflow tests reject progress;
+  // account-quota retry cannot reset a per-conversation cap.
+  it.each(['codex_history_oversized', 'session-turn-limit'])('rebuilds %s after tool execution and continues without replaying the request', async reason => {
     const deps = makeDeps([
       msg('user', 'Send the report once, then check delivery', 'u1'),
       msg('tool_use', { toolUseId: 't1', toolName: 'send_report', input: { report: 'weekly' } }, 't1'),
@@ -2503,11 +2507,27 @@ describe('createContextOverflowRollover', () => {
     });
     const rollover = createContextOverflowRollover(deps);
     rollover.claim('s1');
-    await expect(rollover.tryRecover('s1', { reason: 'codex_history_oversized' })).resolves.toBe(true);
+    await expect(rollover.tryRecover('s1', { reason })).resolves.toBe(true);
     expect(deps.commitRebuild).toHaveBeenCalledWith('s1', expect.stringContaining('Report sent: delivery id 42'),
       expect.objectContaining({ sourceUserClientId: 'u1' }), expect.any(AbortSignal));
     expect(deps.replayUserMessage).toHaveBeenCalledWith('s1', CODEX_HISTORY_CONTINUE_MESSAGE, undefined,
       expect.objectContaining({ continueFromHistory: true, sourceUserClientId: 'u1' }));
+    if (reason === 'session-turn-limit') {
+      expect(deps.commitRebuild).toHaveBeenCalledWith('s1', expect.any(String),
+        expect.objectContaining({ reason: 'native-session-recovery' }), expect.any(AbortSignal));
+    }
+  });
+
+  it('retires a persisted conversation-cap context before the next explicit send', async () => {
+    const deps = makeDeps([msg('user', 'Finish the original work', 'u1'),
+      msg('assistant', 'Completed the first step', 'a1'),
+      msg('error', { reason: 'session-turn-limit', message: 'session_turn_limit_exceeded' }, 'e1')], 'codex');
+    const rollover = createContextOverflowRollover(deps);
+    await expect(rollover.prepareUnhealthySession('s1')).resolves.toBe(true);
+    expect(deps.closeSession).toHaveBeenCalledOnce();
+    expect(deps.commitRebuild).toHaveBeenCalledWith('s1', expect.stringContaining('Completed the first step'),
+      expect.objectContaining({ reason: 'native-session-recovery' }), expect.any(AbortSignal));
+    expect(deps.replayUserMessage).not.toHaveBeenCalled();
   });
 
   it('inherits input intent and allows only one continuation per user input', async () => {
@@ -2618,8 +2638,9 @@ describe('createContextOverflowRollover', () => {
     expect(deps.replayUserMessage).not.toHaveBeenCalled();
   });
 
-  it.each(['slack-hook', 'telegram', undefined, 'bound', 'detached-active'])(
-    'leaves oversized recovery to its external owner: %s', async (origin) => {
+  it.each(['codex_history_oversized', 'session-turn-limit'].flatMap(reason =>
+    ['slack-hook', 'telegram', undefined, 'bound', 'detached-active'].map(origin => ({ reason, origin }))))(
+    'leaves $reason recovery to its external owner: $origin', async ({ reason, origin }) => {
       const deps = makeDeps([msg('user', 'old desktop request', 'u1')]);
       deps.getSessionRow.mockResolvedValue({
         ...(await deps.getSessionRow()), agentKind: 'codex',
@@ -2630,7 +2651,7 @@ describe('createContextOverflowRollover', () => {
         ...deps, hasExternalRecoveryOwner: () => externalTurnActive,
       });
       rollover.claim('s1');
-      const recovery = rollover.tryRecover('s1', { reason: 'codex_history_oversized' });
+      const recovery = rollover.tryRecover('s1', { reason });
       externalTurnActive = false;
       await expect(recovery).resolves.toBe(false);
       expect(deps.closeSession).not.toHaveBeenCalled();

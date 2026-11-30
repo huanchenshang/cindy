@@ -11233,6 +11233,94 @@ it.each(['openai-chat', 'anthropic-messages'].flatMap(wireProtocol =>
   }
 });
 
+// Regression: conversation-cap refusals can stay in the response while native
+// emits no terminal. Unit tier, real requestGuard response transforms, no socket.
+// Existing capacity observations only cover different error codes and ownership.
+it('reports a conversation cap from the final response before stream end and isolates the owning root turn', async () => {
+  const host = await freshCodexProxyHost();
+  mockState.createAnthropicCompatProxy.mockResolvedValueOnce({ url: 'http://127.0.0.1:43211', dispose: vi.fn() });
+  await host.ensureCodexProxyReady();
+  host.registerComposed('limited-task', 'limited-root', '');
+  host.registerComposed('healthy-task', 'healthy-root', '');
+  host.registerChildThread('limited-root', 'limited-child');
+  const limited = vi.fn(), healthy = vi.fn();
+  const offLimited = host.subscribeCodexSessionTurnLimit('limited-task', limited);
+  const offHealthy = host.subscribeCodexSessionTurnLimit('healthy-task', healthy);
+  const proxy = mockState.createAnthropicCompatProxy.mock.calls[0]![0];
+  const response = (threadId: string, contentType = 'text/event-stream', metaThreadId = threadId, httpError = false) => {
+    const guard = proxy.requestGuard({ method: 'POST', url: '/v1/responses', headers: {
+      'thread-id': threadId, 'x-codex-turn-metadata': JSON.stringify({ thread_id: metaThreadId, turn_id: 'turn-100', request_kind: 'model' }),
+    } });
+    const stream = httpError
+      ? guard.errorResponse!({ 'content-type': contentType })!
+      : guard.response({ 'content-type': contentType });
+    stream.resume();
+    return stream;
+  };
+  const refusal = JSON.stringify({ type: 'error', error: { code: 'session_turn_limit_exceeded', message: 'private body must stay out of the receipt' } });
+  try {
+    const stream = response('limited-root');
+    const chunks: Buffer[] = [];
+    stream.on('data', (chunk: Buffer) => chunks.push(chunk));
+    const quote = `data: ${JSON.stringify({ type: 'response.output_text.delta', delta: 'session_turn_limit_exceeded' })}\n\n`;
+    stream.write(quote);
+    await new Promise(resolve => setImmediate(resolve));
+    expect(limited).not.toHaveBeenCalled();
+    const frame = `data: ${refusal}\n\n`;
+    stream.write(frame.slice(0, 17));
+    stream.write(frame.slice(17));
+    await new Promise(resolve => setImmediate(resolve));
+    // No end() or native error notification has occurred.
+    expect(limited.mock.calls).toEqual([[{ threadId: 'limited-root', turnId: 'turn-100' }]]);
+    expect(healthy).not.toHaveBeenCalled();
+    const ended = once(stream, 'end'); stream.end(); await ended;
+    expect(Buffer.concat(chunks).toString()).toBe(quote + frame);
+
+    // HTTP errors bypass output enforcement but must still release the task.
+    const json = response('limited-root', 'application/json', 'limited-root', true);
+    const jsonChunks: Buffer[] = [];
+    json.on('data', (chunk: Buffer) => jsonChunks.push(chunk));
+    const body = JSON.stringify({ code: 'cindy_round_compaction_required', message: 'rejected' });
+    json.write(body.slice(0, 19)); json.write(body.slice(19));
+    await new Promise(resolve => setImmediate(resolve));
+    expect(limited).toHaveBeenCalledTimes(2);
+    const jsonEnded = once(json, 'end'); json.end(); await jsonEnded;
+    expect(Buffer.concat(jsonChunks).toString()).toBe(body);
+
+    // Ordinary rate limits, quoted diagnostics and oversized output are not caps.
+    for (const payload of [
+      { error: { code: 'rate_limit_exceeded', message: 'Too many requests' } },
+      { error: { code: 'insufficient_quota', message: 'Allowance exhausted' } },
+      { message: 'This conversation has reached 100 model turns. Run /compact to continue with a summarized context, or /new to start a new session.' },
+    ]) {
+      const normal = response('limited-root', 'application/json');
+      const ended = once(normal, 'end'); normal.end(JSON.stringify(payload)); await ended;
+    }
+    expect(limited).toHaveBeenCalledTimes(2);
+    const large = response('limited-root');
+    large.write(`data: ${'x'.repeat(70 * 1024)}`);
+    large.write('\r\n'); large.write('\r\n');
+    large.write('event: response.failed\ndata: ' + JSON.stringify({ response: {
+      error: { code: 'session_turn_limit_exceeded' },
+    } }) + '\n\n');
+    const largeEnded = once(large, 'end'); large.end(); await largeEnded;
+    expect(limited).toHaveBeenCalledTimes(3);
+
+    for (const [threadId, metaThreadId] of [['limited-child', 'limited-child'], ['limited-root', 'old-root']]) {
+      const rejectedScope = response(threadId!, 'application/json', metaThreadId!);
+      const ended = once(rejectedScope, 'end'); rejectedScope.end(refusal); await ended;
+    }
+    expect(limited).toHaveBeenCalledTimes(3);
+    const stale = response('limited-root', 'application/json');
+    host.unregister('limited-task');
+    const ended = once(stale, 'end'); stale.end(refusal); await ended;
+    expect(limited).toHaveBeenCalledTimes(3);
+    expect(healthy).not.toHaveBeenCalled();
+  } finally {
+    offLimited(); offHealthy(); await host.disposeCodexProxy();
+  }
+});
+
 // Codex 0.166+ hides upstream "Selected model is at capacity" behind silent retry 1/5 and bare
 // "Reconnecting... 2/5". Verify proxy-level WebSocket + HTTP observation extracts structured,
 // secret-free capacity signals, notifies subscribers, ignores normal assistant text, and clears

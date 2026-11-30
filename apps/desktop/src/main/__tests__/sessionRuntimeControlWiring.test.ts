@@ -15,7 +15,7 @@ import * as schema from '../localDb/schema';
 import type { AgentInputQueuedMessage } from '../../shared/agentInputQueue';
 import { AgentInputCoordinator, type AgentInputCoordinatorDeps } from '../maker-ipc/agent-input-coordinator';
 import {
-  createContextOverflowRollover, isContextOverflowErrorData, isOversizedHistoryErrorData,
+  createContextOverflowRollover, isContextOverflowErrorData, isOversizedHistoryErrorData, isSessionTurnLimitErrorData,
   isUnsupportedRequestOptionErrorData,
 } from '../maker-ipc/contextOverflowRollover';
 import {
@@ -2115,6 +2115,7 @@ describe('Desktop recovery assembly ordering and fences', () => {
         const ports: ContextRecoveryTerminalPorts = {
           getRollover: () => rollover, getSuppressedBroadcasts: () => new Map(),
           isTerminalTurnErrorEvent, isContextOverflowErrorData, isOversizedHistoryErrorData,
+          isSessionTurnLimitErrorData,
           isUnsupportedRequestOptionErrorData, reserveTurnErrorPersistId: vi.fn(),
           releaseReservedTurnErrorPersistId: vi.fn(), onTurnErrorEvent: vi.fn(),
           broadcastToAllWindows: vi.fn(), handleAgentIslandEventAfterBroadcast: vi.fn(),

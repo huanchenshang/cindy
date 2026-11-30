@@ -1512,6 +1512,13 @@ export interface AgentDeps {
     listener: (event: { threadId: string; signal: CodexUpstreamCapacitySignal }) => void,
   ) => () => void;
 
+  /** A real rejected Responses request, bound to its root thread and turn.
+   * No provider body or text crosses this in-process observation port. */
+  subscribeCodexSessionTurnLimit?: (
+    sessionId: string,
+    listener: (event: { threadId: string; turnId: string }) => void,
+  ) => () => void;
+
   /** Desktop proxy observation of the model actually sent for one Codex child thread. */
   getCodexSubagentIdentity?: (args: { childThreadId: string }) => {
     model: string;

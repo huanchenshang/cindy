@@ -297,6 +297,7 @@ import {
   getRejectedCodexDownshiftModel,
   getObservedCodexUpstreamCapacity,
   subscribeCodexUpstreamCapacity,
+  subscribeCodexSessionTurnLimit,
   armCodexHttpRecovery,
   clearCodexProxyAuthInjection,
   ensureCodexControlPlaneProxyReady,
@@ -2002,6 +2003,7 @@ export function getMaker(): Maker {
       getRejectedCodexDownshiftModel,
       getObservedCodexUpstreamCapacity,
       subscribeCodexUpstreamCapacity,
+      subscribeCodexSessionTurnLimit,
       armCodexHttpRecovery,
       registerCodexChildThreadForParent: ({ parentThreadId, childThreadId }) => {
         registerCodexProxyChildThread(parentThreadId, childThreadId);

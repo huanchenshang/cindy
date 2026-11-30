@@ -2,7 +2,7 @@
  * Cindy 保底压缩：统一交接重建，不改写原生历史。
  *
  * 问的只有一件事——当前任务还装不装得进约束。装得进就不动。
- * 字节预算破了（可剥的超大内联图）或 token 预算破了 → 交接重建。
+ * 字节预算、token 预算或上游明确的单会话轮数上限被触发 → 交接重建。
  * Codex 的索引历史归原生运行时所有，不再尝试原地剥图。
  * 不确定 → 不动。
  *
@@ -35,9 +35,12 @@ export function decideCindyCompression(input: {
   local: boolean;
   bytes: CompressionBudgetState;
   tokens: CompressionBudgetState;
+  /** Explicit per-conversation turn rejection, never account quota or a guessed count. */
+  turns?: CompressionBudgetState;
 }): CindyCompressionAction {
   if (!input.local) return 'none';
   if (input.bytes === 'violated') return 'rebuild';
   if (input.tokens === 'violated') return 'rebuild';
+  if (input.turns === 'violated') return 'rebuild';
   return 'none';
 }

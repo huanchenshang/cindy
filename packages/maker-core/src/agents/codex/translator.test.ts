@@ -1184,6 +1184,56 @@ describe('translateErrorNotification', () => {
     expect(classifyCodexError({ message, codexErrorInfo: 'contextWindowExceeded' }).reason).toBe('context-overflow');
   });
 
+  // Regression: native willRetry must not hide explicit exhausted quota behind
+  // a running task. Existing 429 tests cover only transient backoff. Unit tier,
+  // production classifier + terminal translation; no network or real waiting.
+  it.each([
+    { message: 'The allowance is exhausted.', codexErrorInfo: 'usageLimitExceeded' },
+    { message: 'The task cannot continue.', codexErrorInfo: 'sessionBudgetExceeded' },
+    { message: 'HTTP 429: You have hit your usage limit. Try again later.' },
+    { message: 'HTTP 429: {"error":{"code":"insufficient_quota"}}' },
+  ] satisfies Array<Parameters<typeof classifyCodexError>[0]>)('preserves explicit quota exhaustion signals: %j', async error => {
+    const classified = classifyCodexError(error);
+    expect(classified).toMatchObject({ isUsageExhaustion: true, usageLimit: true });
+    const q = createAsyncQueue<AgentEvent>();
+    translateErrorNotification({ threadId: 't1', turnId: 'turn-a', willRetry: false, error }, q, makeCtx(newCodexRuntimeState()));
+    expect(await collect(q)).toEqual([expect.objectContaining({
+      type: 'error', data: expect.objectContaining({ usageLimit: true, isTerminal: true, willRetry: false }),
+    })]);
+  });
+
+  it.each([
+    { message: 'HTTP 429: Too Many Requests', codexErrorInfo: 'rateLimitExceeded' },
+    { message: 'exceeded retry limit, last status: 429 Too Many Requests' },
+    { message: 'rate limit exceeded: The engine is currently overloaded' },
+    { message: 'usage limit', codexErrorInfo: 'cyberPolicy' },
+    { message: 'usage limit', codexErrorInfo: 'unauthorized' },
+    { message: 'Reconnecting... 1/5', additionalDetails: 'insufficient_quota' },
+  ] satisfies Array<Parameters<typeof classifyCodexError>[0]>)('does not stop native retries based on ambiguous or different failures: %j', error => {
+    expect(classifyCodexError(error).isUsageExhaustion).toBe(false);
+  });
+
+  // Installed-client regression: the provider's conversation cap can be hidden
+  // in a reconnect envelope. It needs a context handoff, not account reset waits.
+  // Unit tier; these fixtures were absent from the quota/transient 429 matrix.
+  it.each([
+    { message: '{"error":{"code":"session_turn_limit_exceeded","message":"100 turns reached"}}' },
+    { message: 'Reconnecting... 1/5', additionalDetails: '{"error":{"code":"cindy_round_compaction_required"}}' },
+    { message: 'This conversation has reached 100 model turns. Run /compact to continue with a summarized context, or /new to start a new session.' },
+    { message: '当前会话模型已回复100轮，达到上限。Codex 请输入 /compact 压缩上下文后继续' },
+  ])('separates the conversation turn cap from account exhaustion: %j', error => {
+    expect(classifyCodexError(error)).toMatchObject({
+      reason: 'session-turn-limit', usageLimit: false, isUsageExhaustion: false, isCapacityError: false,
+    });
+  });
+
+  it.each(['cyberPolicy', 'unauthorized', 'usageLimitExceeded', 'sessionBudgetExceeded'] as const)(
+    'does not replace explicit %s with an incidental conversation-cap diagnostic', codexErrorInfo => {
+      expect(classifyCodexError({ message: 'Request rejected.', codexErrorInfo,
+        additionalDetails: '{"error":{"code":"session_turn_limit_exceeded"}}',
+      }).reason).not.toBe('session-turn-limit');
+    });
+
   it('classifyCodexError 把 contextWindowExceeded 与 overload 映射成稳定 reason', () => {
     expect(classifyCodexError({
       message: 'window full',

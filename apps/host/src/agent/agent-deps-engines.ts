@@ -22,6 +22,7 @@ export const PORTS_ONLY_CODEX_READS = {
   getObservedCodexUpstreamCapacity: undefined,
   getRejectedCodexDownshiftModel: undefined,
   subscribeCodexUpstreamCapacity: undefined,
+  subscribeCodexSessionTurnLimit: undefined,
   createCodexAuthTokenReader: undefined,
   disableCodexPluginRuntime: undefined,
   getCodexServerCompactionPreference: undefined,
